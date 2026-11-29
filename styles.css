@@ -1,0 +1,316 @@
+/* TaskList (tasklist-projector) 0.0.2 — Basis-style 4-column table.
+   All rules prefixed tlb-. No :has() (unsupported by the local Chromium build). */
+
+.tlb-view {
+  padding: 14px 18px 40px;
+  overflow-x: auto;
+}
+
+/* ---------- toolbar ---------- */
+.tlb-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  flex-wrap: wrap;
+}
+.tlb-btn {
+  cursor: pointer;
+  padding: 4px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+}
+.tlb-btn:hover { background: var(--background-modifier-hover); }
+.tlb-count { margin-left: auto; color: var(--text-muted); font-size: var(--font-ui-smaller); }
+.tlb-empty {
+  margin-top: 18px;
+  padding: 22px;
+  text-align: center;
+  color: var(--text-muted);
+  border: 1px dashed var(--background-modifier-border);
+  border-radius: 8px;
+}
+
+/* ---------- table ---------- */
+.tlb-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--font-ui-small);
+}
+.tlb-table th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--text-muted);
+  padding: 6px 10px;
+  border-bottom: 2px solid var(--background-modifier-border);
+}
+.tlb-table td {
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--background-modifier-border-hover);
+  vertical-align: middle;
+}
+.tlb-row:hover { background: var(--background-modifier-hover); }
+.tlb-row.tlb-dragging { opacity: 0.45; }
+.tlb-row.tlb-drop-target { box-shadow: inset 0 2px 0 var(--interactive-accent); }
+.tlb-c-num { width: 96px; white-space: nowrap; }
+.tlb-c-name { width: auto; }
+.tlb-c-count { width: 100px; text-align: center; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tlb-c-bar { width: 200px; }
+
+.tlb-num-box { display: flex; align-items: center; gap: 4px; }
+.tlb-toggle {
+  cursor: pointer;
+  width: 18px;
+  height: 18px;
+  line-height: 16px;
+  text-align: center;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 4px;
+  padding: 0;
+}
+.tlb-toggle:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+.tlb-toggle-ph { display: inline-block; width: 18px; }
+.tlb-num { color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.tlb-child .tlb-name { padding-left: calc(var(--tlb-depth, 1) * 14px); }
+
+.tlb-name { cursor: pointer; text-decoration: none; }
+.tlb-name:hover { text-decoration: underline; }
+.tlb-row-ops {
+  float: right;
+  display: inline-flex;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.tlb-row:hover .tlb-row-ops { opacity: 1; }
+.tlb-op {
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  border-radius: 4px;
+  padding: 1px 5px;
+}
+.tlb-op:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+.tlb-op-danger:hover { color: var(--text-error); }
+
+/* ---------- two-colour capsule progress bar ---------- */
+/* Mirrors canvas-mindmap-keyboard's .mm-checklist-progress-bar: a pill whose
+   left segment is "done" (green) and right segment is "todo" (red). */
+.tlb-capsule {
+  display: inline-block;
+  vertical-align: middle;
+  width: calc(100% - 46px);
+  height: 10px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--tlb-todo, #ff6b6b);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.12), 0 1px 2px rgba(0, 0, 0, 0.14);
+}
+.tlb-track { display: flex; height: 100%; width: 100%; }
+.tlb-seg { height: 100%; transition: width 0.2s ease; }
+.tlb-done {
+  background-color: #51cf66;
+  background-image: repeating-linear-gradient(45deg,
+    rgba(255, 255, 255, 0.22) 0 2px,
+    rgba(255, 255, 255, 0) 2px 5px,
+    rgba(0, 0, 0, 0.10) 5px 7px,
+    rgba(255, 255, 255, 0) 7px 10px);
+}
+.tlb-todo {
+  background-color: #ff6b6b;
+  background-image: repeating-linear-gradient(45deg,
+    rgba(255, 255, 255, 0.22) 0 2px,
+    rgba(255, 255, 255, 0) 2px 5px,
+    rgba(0, 0, 0, 0.10) 5px 7px,
+    rgba(255, 255, 255, 0) 7px 10px);
+}
+.tlb-pct {
+  display: inline-block;
+  width: 40px;
+  margin-left: 6px;
+  text-align: right;
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- modal ---------- */
+.tlb-form-row { margin: 12px 0; }
+.tlb-form-row label { display: block; margin-bottom: 4px; font-weight: 600; }
+.tlb-form-row input { width: 100%; }
+.tlb-hint { margin-top: 4px; color: var(--text-muted); font-size: var(--font-ui-smaller); }
+.tlb-modal-btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+.tlb-modal-btns button {
+  cursor: pointer;
+  padding: 5px 14px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+}
+.tlb-btn-primary {
+  background: var(--interactive-accent) !important;
+  color: var(--text-on-accent) !important;
+  border-color: var(--interactive-accent) !important;
+}
+
+/* ---------- note picker (search / [[ completion) ---------- */
+.tlb-link-field { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; position: relative; }
+.tlb-link-field input { flex: 1 1 180px; min-width: 120px; }
+.tlb-pick-btn { white-space: nowrap; border: 1px solid var(--background-modifier-border); }
+.tlb-picker-suggest {
+  flex: 1 1 100%; max-height: 180px; overflow-y: auto;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px; background: var(--background-primary);
+}
+.tlb-picker-list {
+  max-height: 220px; overflow-y: auto; margin: 8px 0;
+  border: 1px solid var(--background-modifier-border); border-radius: 6px;
+}
+.tlb-picker-detail { max-height: 260px; overflow-y: auto; margin-top: 8px; }
+.tlb-picker-detail h3 { margin: 6px 0; font-size: var(--font-ui-small); }
+.tlb-picker-item {
+  display: block; width: 100%; text-align: left; cursor: pointer;
+  border: none; background: transparent; color: var(--text-normal);
+  padding: 4px 8px; border-radius: 4px;
+}
+.tlb-picker-item:hover { background: var(--background-modifier-hover); }
+
+/* ---------- settings page ---------- */
+.tlb-settings-list { margin-top: 12px; }
+.tlb-settings-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+  border-bottom: 1px solid var(--background-modifier-border-hover);
+}
+.tlb-settings-name { font-weight: 500; min-width: 100px; }
+.tlb-settings-link {
+  color: var(--text-muted);
+  font-size: var(--font-ui-smaller);
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tlb-settings-row button {
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+.tlb-settings-row button:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+
+/* ---------- 0.0.3: clickable count/bar + inline task pane ---------- */
+.tlb-c-count.tlb-clickable,
+.tlb-c-bar.tlb-clickable { cursor: pointer; }
+.tlb-c-count.tlb-clickable:hover,
+.tlb-c-bar.tlb-clickable:hover { background: var(--background-modifier-hover); }
+
+.tlb-preview-row > td { padding: 0 !important; border-bottom: 1px solid var(--background-modifier-border); }
+.tlb-preview {
+  margin: 6px 8px 10px 42px;
+  padding: 10px 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 8px;
+  background: var(--background-secondary-alt);
+}
+.tlb-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--background-modifier-border-hover);
+  margin-bottom: 6px;
+}
+.tlb-preview-head .tlb-capsule { width: 160px; flex: 0 0 160px; }
+.tlb-preview-stat { font-variant-numeric: tabular-nums; font-weight: 600; }
+.tlb-preview-src { margin-left: auto; color: var(--text-muted); font-size: var(--font-ui-smaller); }
+
+.tlb-task-list { display: flex; flex-direction: column; gap: 1px; }
+.tlb-task-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+.tlb-task-row:hover { background: var(--background-modifier-hover); }
+.tlb-task-num {
+  width: 42px;
+  text-align: right;
+  color: var(--text-faint);
+  font-size: var(--font-ui-smaller);
+  font-variant-numeric: tabular-nums;
+}
+.tlb-task-row input[type=checkbox] { margin: 0; cursor: pointer; }
+.tlb-task-text { cursor: text; flex: 1; }
+.tlb-task-text:hover { text-decoration: underline dotted var(--text-faint); }
+.tlb-task-input { flex: 1; min-width: 0; }
+.tlb-task-op {
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.tlb-task-op:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+.tlb-task-children { display: flex; flex-direction: column; width: 100%; }
+
+/* ---------- 0.0.4: flat list, six-dot grip, rich-text preview, jump ---------- */
+.tlb-task-row { padding-left: 2px !important; }
+/* Shared drag grip. touch-action:none + -webkit-touch-callout:none stop the
+   mobile long-press highlight (the "grip turns pale" symptom) and page scroll,
+   so Pointer Events can drive the drag instead of the unsupported HTML5 DnD. */
+.tlb-grip {
+  cursor: grab;
+  color: var(--text-faint);
+  font-size: 1.05em;
+  letter-spacing: -2px;
+  padding: 0 4px 0 0;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: none;
+  flex: 0 0 auto;
+}
+.tlb-grip:hover { color: var(--text-normal); }
+.tlb-grip:active { cursor: grabbing; color: var(--text-normal); }
+.tlb-row-grip { font-size: 0.95em; letter-spacing: -1px; }
+.tlb-task-row[draggable="true"] { cursor: default; }
+.tlb-task-dragging { opacity: 0.45; }
+.tlb-task-drop-target { outline: 1px dashed var(--interactive-accent); outline-offset: -1px; }
+.tlb-rich-span { border-radius: 2px; }
+.tlb-task-jump { font-size: var(--font-ui-smaller); }
+.tlb-task-text { min-width: 0; overflow-wrap: anywhere; }
+.tlb-task-empty-ph { color: var(--text-faint); font-style: italic; }
+.tlb-task-empty { cursor: text; }
+
+/* Mobile / narrow pane: keep task text on one flowing line instead of a
+   one-character-per-line column (root cause: flex children without min-width:0). */
+.tlb-task-row > * { min-width: 0; }
+.tlb-task-num { flex: 0 0 42px; min-width: 42px; }
+.tlb-task-grip { flex: 0 0 auto; }
+.tlb-task-row input[type=checkbox] { flex: 0 0 auto; }
+.tlb-task-jump { flex: 0 0 auto; }
+.tlb-task-text { flex: 1 1 auto; min-width: 60px; word-break: break-word; }
+.tlb-preview { margin-left: 12px; }
+@media (max-width: 560px) {
+  .tlb-c-num { width: 84px; }
+  .tlb-preview { margin: 6px 4px 10px 4px; padding: 8px 6px; }
+  .tlb-task-num { flex-basis: 34px; min-width: 34px; }
+  .tlb-preview-head .tlb-capsule { width: 96px; flex-basis: 96px; }
+}
