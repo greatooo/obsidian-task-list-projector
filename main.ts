@@ -19,30 +19,47 @@ import {
   WorkspaceLeaf,
 } from "obsidian";
 import {
+  ColumnValue,
+  ColumnDef,
   Outline,
   TaskItem,
   countTasks,
   headingName,
+  parseColumnNotes,
   parseLink,
   parseOutline,
+  renameKeyInNotes,
+  resolveInherited,
   resolveRange,
   tasksInBlock,
   tasksInRange,
 } from "./core";
 import {
   BoardSettings,
+  ColumnDisplayMode,
+  CustomColumn,
   EmptyTaskMode,
   ProjectItem,
+  addColumn,
   addProject,
   countAll,
   displayName,
+  getColumnDisplayMode,
+  getColumns,
   getEmptyTaskMode,
   getSortDoneLast,
   getTaskOrder,
+  getVisibleColumns,
   makeSettings,
   normalizeSettings,
+  removeColumn,
   removeProject,
+  renameColumn,
+  renameProjectNoteKey,
   reorder,
+  reorderColumns,
+  setColumnVisible,
+  setProjectNote,
   setTaskOrder,
   shiftProject,
   toggleCollapsed,
@@ -101,6 +118,11 @@ interface PreviewTask {
   status: string;
   text: string;
   raw: string;
+  /** Cleaned gogoga note lines and their source line numbers (1:1). */
+  notes: string[];
+  noteLines: number[];
+  /** Resolved custom-column values (own + inherited defaults). */
+  values: Record<string, ColumnValue>;
   children: PreviewTask[];
 }
 
@@ -115,7 +137,9 @@ async function loadPreview(
   app: App,
   link: string,
   source: string,
-  mode: EmptyTaskMode = "include"
+  mode: EmptyTaskMode = "include",
+  columns: ColumnDef[] = [],
+  projectNotes: Record<string, string> = {}
 ): Promise<PreviewData> {
   const empty: PreviewData = { link, file: null, text: "", tasks: [] };
   if (!link || !link.trim()) return empty;
@@ -132,12 +156,22 @@ async function loadPreview(
         ? tasksInBlock(doc.outline.root, r.range.start, r.range.end)
         : tasksInRange(doc.outline.root, r.range.start, r.range.end);
     const lines = doc.text.split(/\r?\n/);
+    // Project-level notes (data.json) seed the inheritance chain: they act as
+    // defaults for every task in this project unless the task writes its own.
+    const projectNoteLines = Object.keys(projectNotes || {})
+      .filter((k) => !!projectNotes[k])
+      .map((k) => k + "：" + projectNotes[k]);
+    const topInherited = parseColumnNotes(projectNoteLines, columns);
     // "exclude" drops items with no text, but keeps their children by lifting
-    // them one level up so nothing else silently disappears.
-    const conv = (list: TaskItem[]): PreviewTask[] => {
+    // them one level up so nothing else silently disappears. Custom-column
+    // values are resolved BEFORE lifting so an excluded parent's own notes
+    // still reach its promoted children.
+    const conv = (list: TaskItem[], inherited: Record<string, ColumnValue>): PreviewTask[] => {
       const out: PreviewTask[] = [];
       for (const t of list) {
-        const children = conv(t.children);
+        const own = parseColumnNotes(t.notes, columns);
+        const values = resolveInherited(inherited, own);
+        const children = conv(t.children, values);
         if (mode === "exclude" && !t.text.trim()) {
           for (const child of children) out.push(child);
           continue;
@@ -148,12 +182,15 @@ async function loadPreview(
           status: t.status,
           text: t.text,
           raw: lines[t.line] || "",
+          notes: t.notes.slice(),
+          noteLines: t.noteLines.slice(),
+          values,
           children,
         });
       }
       return out;
     };
-    return { link, file, text: doc.text, tasks: conv(items) };
+    return { link, file, text: doc.text, tasks: conv(items, topInherited) };
   } catch (_e) {
     return empty;
   }
@@ -224,6 +261,75 @@ async function editTask(app: App, pv: PreviewData, task: PreviewTask, body: stri
     return m[1] + body.trim() + suffix;
   });
   if (changed) task.text = body.trim();
+}
+
+/**
+ * Write one custom-column value back to a task's gogoga note in the source
+ * note. Targets the exact recorded note line (no global text search), keeps
+ * indentation / "> " prefix / trailing block id / newline style. `from` is the
+ * key actually found (may be a previous key); if it differs from `col.key`
+ * and `migrate` is true, the key is renamed in the same single write.
+ */
+async function writeTaskNote(
+  app: App,
+  pv: PreviewData,
+  task: PreviewTask,
+  col: CustomColumn,
+  value: string,
+  from: string,
+  migrate: boolean
+): Promise<boolean> {
+  if (!pv.file) return false;
+  const nl = newlineOf(pv.text);
+  const lines = pv.text.split(/\r?\n/);
+  const trimmed = String(value ?? "").trim();
+  const findKeyLine = (key: string): number => {
+    for (let i = 0; i < task.noteLines.length; i += 1) {
+      const ln = task.noteLines[i];
+      const body = String(lines[ln] ?? "").replace(/^\s*>\s?/, "").trim();
+      const m = /^([^：:]{1,24})[：:]/.exec(body);
+      if (m && m[1].trim() === key) return ln;
+    }
+    return -1;
+  };
+  const keyToWrite = migrate && from && from !== col.key ? col.key : (from || col.key);
+  let target = findKeyLine(keyToWrite);
+  if (target < 0 && from) target = findKeyLine(from);
+
+  if (target >= 0) {
+    if (!trimmed) {
+      lines.splice(target, 1); // remove the note line entirely
+    } else {
+      const raw = lines[target];
+      const lead = /^(\s*(?:>\s?)?)/.exec(raw)?.[1] || "";
+      const rest = raw.slice(lead.length);
+      const km = /^([^：:]{1,24})([：:]\s*)(.*)$/.exec(rest);
+      const tailMatch = /(\s+\^[A-Za-z0-9_-]+)\s*$/.exec(km ? km[3] : rest);
+      const tail = tailMatch ? tailMatch[1] : "";
+      lines[target] = lead + keyToWrite + (km ? km[2] : "：") + trimmed + tail;
+    }
+  } else if (trimmed) {
+    // Append a new note line right after the task's last existing note line,
+    // or directly under the task line if there are no notes yet.
+    const unit = /\t/.test(lines[task.line] || "") ? "\t" : "  ";
+    const baseIndent = /^([ \t]*)/.exec(lines[task.line] || "")?.[1] || "";
+    const prefix = baseIndent + unit + "> ";
+    const lastNote = task.noteLines.length ? Math.max(...task.noteLines) : task.line;
+    lines.splice(lastNote + 1, 0, prefix + col.key + "：" + trimmed);
+  } else {
+    return false; // clearing a value that isn't there: no-op
+  }
+
+  const full = lines.join(nl);
+  try {
+    await app.vault.modify(pv.file, full);
+  } catch (_e) {
+    new Notice("写回备注失败：" + pv.file.basename);
+    return false;
+  }
+  pv.text = full;
+  clearDocCache(pv.file.path);
+  return true;
 }
 
 interface TaskLoc {
@@ -658,6 +764,9 @@ class BoardView extends ItemView {
   private expanded = new Set<string>();
   /** Newly inserted empty line: keep it visible and open its editor once. */
   private pendingEdit: { id: string; line: number } | null = null;
+  /** Floating custom-column detail panel (hover mode). */
+  private detail: HTMLElement | null = null;
+  private detailTimer: number | null = null;
 
   constructor(leaf: WorkspaceLeaf, private plugin: TaskListPlugin) {
     super(leaf);
@@ -702,6 +811,8 @@ class BoardView extends ItemView {
   async render(): Promise<void> {
     const el = this.contentEl;
     el.empty();
+    this.detail = null;
+    this.detailTimer = null;
     el.addClass("tlb-view");
 
     const bar = el.createDiv({ cls: "tlb-toolbar" });
@@ -730,6 +841,10 @@ class BoardView extends ItemView {
     const total = countAll(this.plugin.settings);
     bar.createEl("span", { cls: "tlb-count", text: "共 " + total + " 项" });
 
+    const mode = getColumnDisplayMode(this.plugin.settings);
+    const cols = mode === "inline" ? getVisibleColumns(this.plugin.settings) : [];
+    const colSpan = 4 + cols.length;
+
     const table = el.createEl("table", { cls: "tlb-table" });
     const thead = table.createEl("thead");
     const hr = thead.createEl("tr");
@@ -737,6 +852,49 @@ class BoardView extends ItemView {
     hr.createEl("th", { cls: "tlb-c-name", text: "项目" });
     hr.createEl("th", { cls: "tlb-c-count", text: "完成/总数" });
     hr.createEl("th", { cls: "tlb-c-bar", text: "进度" });
+    // Custom column headers (inline mode only), each draggable to reorder.
+    for (const col of cols) {
+      const th = hr.createEl("th", { cls: "tlb-c-custom tlb-col-head", text: "" });
+      th.dataset.col = col.id;
+      th.setAttribute("draggable", "true");
+      th.createEl("span", { cls: "tlb-col-label", text: col.label || col.key });
+      const grip = th.createEl("span", { cls: "tlb-grip tlb-col-grip", text: "⠿" });
+      grip.title = "拖动调整列顺序";
+      const dropCol = async (from: string, to: string): Promise<void> => {
+        if (from && to && reorderColumns(this.plugin.settings, from, to)) {
+          await this.plugin.save();
+          await this.plugin.refreshViews();
+        }
+      };
+      th.ondragstart = (e: DragEvent) => {
+        if (touchDragActive) {
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          return;
+        }
+        if (e.dataTransfer) e.dataTransfer.setData("text/plain", col.id);
+        th.addClass("tlb-col-dragging");
+      };
+      th.ondragend = () => th.removeClass("tlb-col-dragging");
+      th.ondragover = (e: DragEvent) => {
+        e.preventDefault();
+        th.addClass("tlb-col-drop-target");
+      };
+      th.ondragleave = () => th.removeClass("tlb-col-drop-target");
+      th.ondrop = async (e: DragEvent) => {
+        e.preventDefault();
+        th.removeClass("tlb-col-drop-target");
+        await dropCol(e.dataTransfer ? e.dataTransfer.getData("text/plain") : "", col.id);
+      };
+      attachTouchDrag(
+        grip,
+        th,
+        ".tlb-col-head",
+        "tlb-col-drop-target",
+        () => col.id,
+        (el) => (el as HTMLElement).dataset.col || "",
+        dropCol
+      );
+    }
 
     const tbody = table.createEl("tbody");
 
@@ -806,11 +964,30 @@ class BoardView extends ItemView {
           await this.plugin.save();
           await this.render();
         };
+        // Right-click -> rename a note key on this project and ALL descendant
+        // tasks (project's own notes live in data.json; task notes in files).
+        row.oncontextmenu = (e: MouseEvent) => {
+          e.preventDefault();
+          e.stopPropagation();
+          const menu = new Menu(this.app);
+          menu.addItem((mi) =>
+            mi.setTitle("更新备注名到本级及子级").setIcon("pencil")
+              .onClick(() => void this.renameNoteKeyProject(item))
+          );
+          menu.showAtMouseEvent(e);
+        };
 
         // preview data (cached, in-memory)
         let pv = this.previews.get(item.id);
         if (!pv || pv.link !== item.link) {
-          pv = await loadPreview(this.app, item.link, "", getEmptyTaskMode(this.plugin.settings));
+          pv = await loadPreview(
+            this.app,
+            item.link,
+            "",
+            getEmptyTaskMode(this.plugin.settings),
+            getColumns(this.plugin.settings) as ColumnDef[],
+            item.notes || {}
+          );
           this.previews.set(item.id, pv);
         }
         const stat = countPreview(pv);
@@ -838,6 +1015,37 @@ class BoardView extends ItemView {
         track.createDiv({ cls: "tlb-seg tlb-done" }).style.width = value + "%";
         track.createDiv({ cls: "tlb-seg tlb-todo" }).style.width = (100 - value) + "%";
         barTd.createEl("span", { cls: "tlb-pct", text: value + "%" });
+
+        // Inline mode: one editable cell per visible custom column. Project
+        // notes live in data.json (a project has no source-note line).
+        const projectOwn = parseColumnNotes(
+          Object.keys(item.notes || {}).filter((k) => !!item.notes![k]).map((k) => k + "：" + item.notes![k]),
+          getColumns(this.plugin.settings) as ColumnDef[]
+        );
+        for (const col of cols) {
+          const cell = row.createEl("td", { cls: "tlb-c-custom tlb-cell-value" });
+          const cv = projectOwn[col.id];
+          const shown = cv ? cv.value : "";
+          const span = cell.createEl("span", {
+            cls: "tlb-val" + (shown ? "" : " tlb-val-empty") + (cv && cv.pending ? " tlb-val-pending" : ""),
+            text: shown || "—",
+          });
+          if (cv && cv.pending) span.title = "旧列名「" + cv.sourceKey + "」，编辑后自动同步为「" + col.key + "」";
+          span.onclick = (e: MouseEvent) => {
+            e.stopPropagation();
+            this.beginProjectNoteEdit(span, item, col, cv);
+          };
+        }
+
+        // Hover mode: Ctrl+hover (or long-press on touch) shows a detail panel
+        // listing the visible custom columns for this project.
+        if (mode === "hover") {
+          this.attachHover(row, () => this.buildDetail(
+            "项目：" + displayName(item),
+            projectOwn,
+            (col, cv) => (value: string) => this.commitProjectNote(item, col, cv, value)
+          ));
+        }
 
         // drag & drop reorder within the same level (mouse + touch)
         const dropProject = async (from: string, to: string): Promise<void> => {
@@ -919,6 +1127,208 @@ class BoardView extends ItemView {
   }
 
   /** Replace a task's text span with an editor (click-to-edit + new-line auto-edit). */
+  // ---------------- custom columns: inline value editing ---------------- //
+
+  /** Inline edit of a PROJECT's own note value (stored in data.json). */
+  private beginProjectNoteEdit(
+    span: HTMLElement,
+    item: ProjectItem,
+    col: CustomColumn,
+    cv?: ColumnValue
+  ): void {
+    const input = this.contentEl.ownerDocument.createElement("input");
+    input.type = "text";
+    input.className = "tlb-task-input";
+    input.value = cv ? cv.value : "";
+    input.placeholder = col.key + "：…";
+    span.replaceWith(input);
+    input.focus();
+    const commit = async (save: boolean): Promise<void> => {
+      if (save) await this.commitProjectNote(item, col, cv, input.value);
+      await this.render();
+    };
+    input.onkeydown = (ev: KeyboardEvent) => {
+      if (ev.key === "Enter") { ev.preventDefault(); void commit(true); }
+      else if (ev.key === "Escape") { ev.preventDefault(); void commit(false); }
+    };
+    input.onblur = () => { if (input.isConnected) void commit(true); };
+  }
+
+  private async commitProjectNote(
+    item: ProjectItem,
+    col: CustomColumn,
+    cv: ColumnValue | undefined,
+    value: string
+  ): Promise<void> {
+    const keyToWrite = cv && cv.pending ? cv.sourceKey : col.key;
+    setProjectNote(this.plugin.settings, item.id, keyToWrite, value);
+    // Lazy migration on edit: rename the old key to the current one.
+    if (cv && cv.pending && keyToWrite !== col.key && String(value).trim()) {
+      renameProjectNoteKey(this.plugin.settings, item.id, keyToWrite, col.key);
+    }
+    await this.plugin.save();
+    this.previews.clear();
+  }
+
+  /** Inline edit of a TASK's note value (written back to the source note). */
+  private beginTaskNoteEdit(
+    span: HTMLElement,
+    pv: PreviewData,
+    task: PreviewTask,
+    col: CustomColumn,
+    cv?: ColumnValue
+  ): void {
+    const input = this.contentEl.ownerDocument.createElement("input");
+    input.type = "text";
+    input.className = "tlb-task-input";
+    input.value = cv ? cv.value : "";
+    input.placeholder = col.key + "：…";
+    span.replaceWith(input);
+    input.focus();
+    const commit = async (save: boolean): Promise<void> => {
+      if (save && pv.file) {
+        await writeTaskNote(
+          this.app, pv, task, col, input.value,
+          cv ? cv.sourceKey : "", true
+        );
+      }
+      await this.render();
+    };
+    input.onkeydown = (ev: KeyboardEvent) => {
+      if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
+        ev.preventDefault();
+        void this.jumpToTask(pv, task);
+      } else if (ev.key === "Enter") { ev.preventDefault(); void commit(true); }
+      else if (ev.key === "Escape") { ev.preventDefault(); void commit(false); }
+    };
+    input.onblur = () => { if (input.isConnected) void commit(true); };
+  }
+
+  // ---------------- hover detail panel ---------------- //
+
+  private attachHover(row: HTMLElement, build: () => HTMLElement): void {
+    const show = (e: MouseEvent): void => {
+      if (e.ctrlKey || e.metaKey) {
+        if (this.detailTimer !== null) window.clearTimeout(this.detailTimer);
+        this.showDetail(build(), e.clientX, e.clientY);
+      }
+    };
+    row.addEventListener("mouseover", show);
+    row.addEventListener("mousemove", (e: MouseEvent) => {
+      if ((e.ctrlKey || e.metaKey) && this.detail) {
+        this.placeDetail(e.clientX, e.clientY);
+      }
+    });
+    row.addEventListener("mouseout", () => this.scheduleDetailHide());
+    // Touch: long press anywhere on the row reveals the detail panel.
+    let timer: number | null = null;
+    let startX = 0;
+    let startY = 0;
+    row.addEventListener("touchstart", (e: TouchEvent) => {
+      if (!e.touches.length) return;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      timer = window.setTimeout(() => {
+        timer = null;
+        this.showDetail(build(), startX, startY);
+      }, 550);
+    }, { passive: true });
+    row.addEventListener("touchmove", (e: TouchEvent) => {
+      if (timer !== null && e.touches.length) {
+        const dx = e.touches[0].clientX - startX;
+        const dy = e.touches[0].clientY - startY;
+        if (Math.sqrt(dx * dx + dy * dy) > 10) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+      }
+    }, { passive: true });
+    const cancel = (): void => { if (timer !== null) { window.clearTimeout(timer); timer = null; } };
+    row.addEventListener("touchend", cancel);
+    row.addEventListener("touchcancel", cancel);
+  }
+
+  private buildDetail(
+    title: string,
+    values: Record<string, ColumnValue>,
+    commit: (col: CustomColumn, cv: ColumnValue | undefined) => (value: string) => void | Promise<void>
+  ): HTMLElement {
+    const doc = this.contentEl.ownerDocument;
+    const box = doc.createElement("div");
+    box.className = "tlb-detail";
+    box.createEl("div", { cls: "tlb-detail-title", text: title });
+    const cols = getVisibleColumns(this.plugin.settings);
+    if (!cols.length) {
+      box.createEl("div", { cls: "tlb-hint", text: "尚未定义自定义列。请在插件设置里添加。" });
+      return box;
+    }
+    for (const col of cols) {
+      const row = box.createDiv({ cls: "tlb-detail-row" });
+      row.createEl("span", { cls: "tlb-detail-key", text: (col.label || col.key) + "：" });
+      const cv = values[col.id];
+      const shown = cv ? cv.value : "";
+      const val = row.createEl("span", {
+        cls: "tlb-detail-val" + (shown ? "" : " tlb-val-empty") + (cv && cv.pending ? " tlb-val-pending" : ""),
+        text: shown || "—",
+      });
+      if (cv && cv.pending) val.title = "旧列名「" + cv.sourceKey + "」，编辑后自动同步";
+      val.onclick = (e: MouseEvent) => {
+        e.stopPropagation();
+        const input = doc.createElement("input");
+        input.type = "text";
+        input.className = "tlb-task-input";
+        input.value = cv ? cv.value : "";
+        input.placeholder = col.key + "：…";
+        val.replaceWith(input);
+        input.focus();
+        const done = async (save: boolean): Promise<void> => {
+          if (save) await commit(col, cv)(input.value);
+          this.hideDetail();
+          await this.render();
+        };
+        input.onkeydown = (ev: KeyboardEvent) => {
+          if (ev.key === "Enter") { ev.preventDefault(); void done(true); }
+          else if (ev.key === "Escape") { ev.preventDefault(); void done(false); }
+        };
+        input.onblur = () => { if (input.isConnected) void done(true); };
+      };
+    }
+    return box;
+  }
+
+  private showDetail(box: HTMLElement, x: number, y: number): void {
+    this.hideDetail();
+    box.addClass("tlb-detail");
+    this.contentEl.appendChild(box);
+    this.detail = box;
+    this.placeDetail(x, y);
+  }
+
+  private placeDetail(x: number, y: number): void {
+    if (!this.detail) return;
+    const pad = 14;
+    const w = this.detail.offsetWidth || 240;
+    const h = this.detail.offsetHeight || 120;
+    let left = x + pad;
+    let top = y + pad;
+    const vw = this.contentEl.clientWidth || window.innerWidth;
+    const vh = this.contentEl.clientHeight || window.innerHeight;
+    if (left + w > vw - 8) left = Math.max(8, x - w - pad);
+    if (top + h > vh - 8) top = Math.max(8, y - h - pad);
+    this.detail.style.left = left + "px";
+    this.detail.style.top = top + "px";
+  }
+
+  private hideDetail(): void {
+    if (this.detailTimer !== null) { window.clearTimeout(this.detailTimer); this.detailTimer = null; }
+    if (this.detail) { this.detail.remove(); this.detail = null; }
+  }
+
+  private scheduleDetailHide(): void {
+    if (this.detailTimer !== null) window.clearTimeout(this.detailTimer);
+    this.detailTimer = window.setTimeout(() => this.hideDetail(), 400);
+  }
+
   private beginEdit(text: HTMLElement, pv: PreviewData, t: PreviewTask): void {
     const input = this.contentEl.ownerDocument.createElement("input");
     input.type = "text";
@@ -999,7 +1409,7 @@ class BoardView extends ItemView {
   private drawPreview(tbody: HTMLTableSectionElement, id: string, pv: PreviewData): void {
     const paneRow = tbody.createEl("tr", { cls: "tlb-preview-row" });
     const cell = paneRow.createEl("td", { cls: "tlb-preview-cell" });
-    cell.setAttribute("colspan", "4");
+    cell.setAttribute("colspan", String(4 + getVisibleColumns(this.plugin.settings).length));
     const box = cell.createDiv({ cls: "tlb-preview" });
 
     const head = box.createDiv({ cls: "tlb-preview-head" });
@@ -1044,6 +1454,9 @@ class BoardView extends ItemView {
             status: m[1],
             text: m[2].replace(/\s+\^[A-Za-z0-9_-]+\s*$/, ""),
             raw,
+            notes: [],
+            noteLines: [],
+            values: {},
             children: [],
           },
           no: String(flat.length + 1),
@@ -1159,8 +1572,39 @@ class BoardView extends ItemView {
           item.setTitle("插入子任务（下一级）").setIcon("indent")
             .onClick(() => void this.insertTask(pv, t, true, id))
         );
+        menu.addItem((item) =>
+          item.setTitle("更新备注名到本级及子级").setIcon("pencil")
+            .onClick(() => void this.renameNoteKeyTask(pv, t))
+        );
         menu.showAtMouseEvent(e);
       };
+
+      // Custom-column value cells (inline mode) drawn after the task text.
+      const inlineCols = getColumnDisplayMode(this.plugin.settings) === "inline"
+        ? getVisibleColumns(this.plugin.settings) : [];
+      for (const col of inlineCols) {
+        const cv = t.values[col.id];
+        const shown = cv ? cv.value : "";
+        const cspan = line.createEl("span", {
+          cls: "tlb-task-val" + (shown ? "" : " tlb-val-empty") + (cv && cv.pending ? " tlb-val-pending" : ""),
+          text: shown || "—",
+        });
+        if (cv && cv.pending) cspan.title = "旧列名「" + cv.sourceKey + "」，编辑后自动同步为「" + col.key + "」";
+        cspan.onclick = (e: MouseEvent) => {
+          e.stopPropagation();
+          this.beginTaskNoteEdit(cspan, pv, t, col, cv);
+        };
+      }
+
+      // Hover mode: Ctrl+hover / long-press on a task row shows its columns.
+      if (getColumnDisplayMode(this.plugin.settings) === "hover") {
+        this.attachHover(line, () => this.buildDetail(
+          "任务：" + (t.text || "（空）"),
+          t.values,
+          (col, cv) => (value: string) => this.commitTaskNoteFromDetail(pv, t, col, cv, value)
+        ));
+      }
+
       // Explicit jump button next to each task.
       const jump = line.createEl("button", { cls: "tlb-task-op tlb-task-jump", text: "↗", title: "跳到源笔记该任务行" });
       jump.onclick = (e: MouseEvent) => {
@@ -1168,6 +1612,189 @@ class BoardView extends ItemView {
         void this.jumpToTask(pv, t);
       };
     }
+  }
+
+  /** Commit a column value edited from the hover detail panel (task). */
+  private async commitTaskNoteFromDetail(
+    pv: PreviewData,
+    task: PreviewTask,
+    col: CustomColumn,
+    cv: ColumnValue | undefined,
+    value: string
+  ): Promise<void> {
+    if (!pv.file) return;
+    await writeTaskNote(this.app, pv, task, col, value, cv ? cv.sourceKey : "", true);
+  }
+
+  /**
+   * Right-click -> rename a note key on THIS task and all its descendants.
+   * Shows a dry-run preview (file / line / old -> new) and asks for confirmation
+   * before writing. Scoped to this subtree only, never the whole vault.
+   */
+  private async renameNoteKeyTask(pv: PreviewData, task: PreviewTask): Promise<void> {
+    if (!pv.file) {
+      new Notice("该任务没有关联笔记，无法更新备注名");
+      return;
+    }
+    const cols = getColumns(this.plugin.settings);
+    if (!cols.length) {
+      new Notice("请先在插件设置里添加自定义列");
+      return;
+    }
+    const from = window.prompt(
+      "要更新的旧备注名（精确匹配，如：负责人）：",
+      cols[0] ? cols[0].key : ""
+    );
+    if (!from || !from.trim()) return;
+    const to = window.prompt("更新为新的备注名：", from.trim());
+    if (!to || !to.trim() || to.trim() === from.trim()) return;
+
+    // Take this task plus all following lines indented deeper (its note lines
+    // and descendants), stopping at the next sibling or parent.
+    const lines = pv.text.split(/\r?\n/);
+    const changed: string[] = [];
+    const edits: Array<{ line: number; next: string }> = [];
+    const ownLine = task.line;
+    const indentOf = (s: string): number => (/^([ \t]*)/.exec(s)?.[1] || "").replace(/\t/g, "  ").length;
+    const baseIndent = indentOf(lines[ownLine] || "");
+    // Include the task itself plus following lines that are indented deeper
+    // (its note lines and descendants), stopping at the next sibling/parent.
+    const affectedLines = new Set<number>([ownLine]);
+    for (let i = ownLine + 1; i < lines.length; i += 1) {
+      const l = lines[i];
+      if (!l.trim()) continue;
+      if (indentOf(l) > baseIndent) affectedLines.add(i);
+      else break;
+    }
+    for (const ln of affectedLines) {
+      const raw = lines[ln];
+      const next = renameKeyInNotes([raw], from.trim(), to.trim())[0];
+      if (next !== raw) {
+        edits.push({ line: ln, next });
+        changed.push("第 " + (ln + 1) + " 行：" + from.trim() + " → " + to.trim());
+      }
+    }
+    if (!edits.length) {
+      new Notice("本级及子级中没有找到备注名「" + from.trim() + "」");
+      return;
+    }
+    if (!window.confirm(
+      "将把「" + from.trim() + "」改为「" + to.trim() + "」，影响 " + edits.length + " 行：\n" +
+      changed.slice(0, 12).join("\n") + (changed.length > 12 ? "\n…" : "") +
+      "\n\n确认写回源笔记？"
+    )) return;
+
+    const full = lines.slice();
+    for (const e of edits) full[e.line] = e.next;
+    try {
+      await this.app.vault.modify(pv.file, full.join(newlineOf(pv.text)));
+    } catch (_err) {
+      new Notice("写回笔记失败：" + pv.file.basename);
+      return;
+    }
+    // Keep column definitions in sync so the renamed key stays recognised.
+    for (const col of cols) {
+      if (col.key === from.trim() || (col.previousKeys || []).includes(from.trim())) {
+        renameColumn(this.plugin.settings, col.id, to.trim());
+      }
+    }
+    await this.plugin.save();
+    this.previews.clear();
+    clearDocCache(pv.file.path);
+    await this.plugin.refreshViews();
+    new Notice("已更新 " + edits.length + " 行备注名");
+  }
+
+  /**
+   * Right-click on a PROJECT: rename a note key on the project itself (data.json)
+   * and on every task in the project subtree (source notes). Dry-run preview +
+   * confirmation before writing any file.
+   */
+  private async renameNoteKeyProject(item: ProjectItem): Promise<void> {
+    const cols = getColumns(this.plugin.settings);
+    if (!cols.length) {
+      new Notice("请先在插件设置里添加自定义列");
+      return;
+    }
+    const from = window.prompt("要更新的旧备注名（精确匹配）：", cols[0] ? cols[0].key : "");
+    if (!from || !from.trim()) return;
+    const to = window.prompt("更新为新的备注名：", from.trim());
+    if (!to || !to.trim() || to.trim() === from.trim()) return;
+    const oldKey = from.trim();
+    const newKey = to.trim();
+
+    // Collect every project in this subtree.
+    const projects: ProjectItem[] = [];
+    const walk = (list: ProjectItem[]): void => {
+      for (const p of list) {
+        if (p.id === item.id || containsProject(item.children, p.id)) projects.push(p);
+      }
+    };
+    walk(this.plugin.settings.projects);
+
+    interface FileEdit { file: TFile; full: string; count: number; preview: string[] }
+    const fileEdits = new Map<string, FileEdit>();
+    let projectCount = 0;
+    const previews: string[] = [];
+
+    for (const p of projects) {
+      // project's own notes in data.json
+      if (p.notes && Object.prototype.hasOwnProperty.call(p.notes, oldKey)) {
+        projectCount += 1;
+        previews.push("项目「" + displayName(p) + "」：" + oldKey + " → " + newKey);
+      }
+      if (!p.link) continue;
+      const sub = parseLink(p.link);
+      if (!sub || !sub.path) continue;
+      const file = fileFor(this.app, sub.path, "");
+      if (!file || fileEdits.has(file.path)) continue;
+      try {
+        const doc = await docFor(this.app, file);
+        const lines = doc.text.split(/\r?\n/);
+        let count = 0;
+        const localPreview: string[] = [];
+        for (let i = 0; i < lines.length; i += 1) {
+          if (!/^\s*>/.test(lines[i])) continue;
+          const next = renameKeyInNotes([lines[i]], oldKey, newKey)[0];
+          if (next !== lines[i]) {
+            lines[i] = next;
+            count += 1;
+            if (localPreview.length < 3) localPreview.push(file.basename + " 第 " + (i + 1) + " 行");
+          }
+        }
+        if (count) {
+          fileEdits.set(file.path, { file, full: lines.join(newlineOf(doc.text)), count, preview: localPreview });
+          previews.push(...localPreview);
+        }
+      } catch (_e) { /* unreadable file: skip */ }
+    }
+
+    const total = projectCount + Array.from(fileEdits.values()).reduce((n, e) => n + e.count, 0);
+    if (!total) {
+      new Notice("该项目及其子级中没有找到备注名「" + oldKey + "」");
+      return;
+    }
+    if (!window.confirm(
+      "将把「" + oldKey + "」改为「" + newKey + "」，影响 " + total + " 处：\n" +
+      previews.slice(0, 15).join("\n") + (previews.length > 15 ? "\n…" : "") +
+      "\n\n确认写回？"
+    )) return;
+
+    for (const p of projects) renameProjectNoteKey(this.plugin.settings, p.id, oldKey, newKey);
+    for (const e of fileEdits.values()) {
+      try { await this.app.vault.modify(e.file, e.full); }
+      catch (_err) { new Notice("写回失败：" + e.file.basename); }
+      clearDocCache(e.file.path);
+    }
+    for (const col of cols) {
+      if (col.key === oldKey || (col.previousKeys || []).includes(oldKey)) {
+        renameColumn(this.plugin.settings, col.id, newKey);
+      }
+    }
+    await this.plugin.save();
+    this.previews.clear();
+    await this.plugin.refreshViews();
+    new Notice("已更新 " + total + " 处备注名（" + fileEdits.size + " 个笔记）");
   }
 
   private editProject(id: string | null, parentId: string | null): void {
@@ -1197,6 +1824,14 @@ function findItem(settings: BoardSettings, id: string): ProjectItem | null {
     return null;
   };
   return walk(settings.projects);
+}
+
+/** True when `id` is a descendant of the project `root`. */
+function containsProject(list: ProjectItem[], id: string): boolean {
+  for (const p of list) {
+    if (p.id === id || containsProject(p.children, id)) return true;
+  }
+  return false;
 }
 
 function findParentId(settings: BoardSettings, id: string): string | null {
@@ -1255,6 +1890,87 @@ class TaskListSettingTab extends PluginSettingTab {
         });
         return t;
       });
+
+    new Setting(containerEl)
+      .setName("自定义列展示方式")
+      .setDesc("悬浮：Ctrl+鼠标左键（手机长按）任务/项目弹出详情栏；直接加列：在主看板表格里增加列。")
+      .addDropdown((d) => {
+        d.addOption("inline", "直接加列（主看板多列）");
+        d.addOption("hover", "悬浮详情栏（Ctrl+悬浮 / 手机长按）");
+        d.setValue(getColumnDisplayMode(this.plugin.settings));
+        d.onChange(async (v) => {
+          this.plugin.settings.columnDisplayMode = v as ColumnDisplayMode;
+          await this.plugin.save();
+          await this.plugin.refreshViews();
+        });
+        return d;
+      });
+
+    containerEl.createEl("h3", { text: "自定义列（读取 gogoga 备注「列名：值」）" });
+    containerEl.createEl("p", {
+      cls: "tlb-hint",
+      text: "列名精确匹配备注里的键（列叫「负责人」只认「负责人：」，不认「owner:」）。勾选的列才显示；可少于实际备注项。列值可点击编辑并写回原笔记；父级备注作为子级默认值，子级手写值优先。",
+    });
+    const colList = containerEl.createDiv({ cls: "tlb-cols" });
+    const drawCols = (): void => {
+      colList.empty();
+      const cols = getColumns(this.plugin.settings);
+      if (!cols.length) colList.createEl("div", { cls: "tlb-hint", text: "还没有自定义列。" });
+      for (const col of cols) {
+        const row = colList.createDiv({ cls: "tlb-col-row" });
+        const cb = row.createEl("input", { type: "checkbox", title: "是否显示该列" });
+        cb.checked = col.visible !== false;
+        cb.onclick = async () => {
+          setColumnVisible(this.plugin.settings, col.id, cb.checked);
+          await this.plugin.save();
+          await this.plugin.refreshViews();
+        };
+        row.createEl("span", { cls: "tlb-col-key", text: col.key });
+        row.createEl("span", { cls: "tlb-col-label-note", text: col.label && col.label !== col.key ? "→ " + col.label : "" });
+        if (col.previousKeys && col.previousKeys.length) {
+          row.createEl("span", { cls: "tlb-col-prev", text: "旧名：" + col.previousKeys.join("、") });
+        }
+        const up = row.createEl("button", { text: "↑", title: "上移列" });
+        up.onclick = async () => {
+          const i = cols.indexOf(col);
+          if (i > 0 && reorderColumns(this.plugin.settings, col.id, cols[i - 1].id)) {
+            await this.plugin.save(); drawCols(); await this.plugin.refreshViews();
+          }
+        };
+        const edit = row.createEl("button", { text: "✎", title: "改列名/表头" });
+        edit.onclick = () => {
+          const newKey = window.prompt("列名（精确匹配备注的键）：", col.key);
+          if (newKey === null) return;
+          const newLabel = window.prompt("表头显示名（留空同列名）：", col.label || col.key);
+          if (newLabel === null) return;
+          const oldKey = col.key;
+          if (newKey.trim()) renameColumn(this.plugin.settings, col.id, newKey.trim());
+          col.label = (newLabel.trim() || newKey.trim() || oldKey);
+          void this.plugin.save().then(() => { drawCols(); void this.plugin.refreshViews(); });
+          if (newKey.trim() && newKey.trim() !== oldKey) {
+            new Notice("列名已改为「" + newKey.trim() + "」。旧备注会在编辑对应任务时自动同步；也可在项目/任务上右键「更新备注名到本级及子级」立即批量改。");
+          }
+        };
+        const del = row.createEl("button", { text: "×", title: "删除列（不改笔记内容）" });
+        del.onclick = async () => {
+          if (!window.confirm("删除列「" + col.key + "」？不会改动笔记里的备注内容。")) return;
+          removeColumn(this.plugin.settings, col.id);
+          await this.plugin.save(); drawCols(); await this.plugin.refreshViews();
+        };
+      }
+    };
+    drawCols();
+    new Setting(containerEl).addButton((b) =>
+      b.setButtonText("＋ 添加自定义列").onClick(() => {
+        const key = window.prompt("新列名（如：负责人、截止、优先级）：");
+        if (!key || !key.trim()) return;
+        if (addColumn(this.plugin.settings, key.trim())) {
+          void this.plugin.save().then(() => { drawCols(); void this.plugin.refreshViews(); });
+        } else {
+          new Notice("列名「" + key.trim() + "」已存在");
+        }
+      })
+    );
 
     new Setting(containerEl).addButton((b) =>
       b.setButtonText("＋ 添加项目").setCta().onClick(() => {

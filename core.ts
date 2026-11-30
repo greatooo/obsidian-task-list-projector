@@ -26,6 +26,8 @@ export interface OutlineNode {
   /** 0-based line index in the FULL file (frontmatter included) */
   line: number;
   notes: string[];
+  /** 0-based source line for each entry in `notes` (same order). */
+  noteLines: number[];
   children: OutlineNode[];
   parent: OutlineNode | null;
 }
@@ -101,6 +103,7 @@ function makeNode(
     level,
     line,
     notes: [],
+    noteLines: [],
     children: [],
     parent,
   };
@@ -203,7 +206,10 @@ export function parseOutline(text: string): Outline {
 
     // note line: gogoga convention, a paragraph after a node belongs to it
     const note = cleanNote(line);
-    if (note.trim() !== "") lastNode.notes.push(note);
+    if (note.trim() !== "") {
+      lastNode.notes.push(note);
+      lastNode.noteLines.push(lineNo);
+    }
   }
 
   return { root, fileTitle, headingCount, listCount };
@@ -360,6 +366,8 @@ export interface TaskItem {
   text: string;
   /** note lines under the task (gogoga convention) */
   notes: string[];
+  /** 0-based source line for each entry in `notes` (same order). */
+  noteLines: number[];
   markers: TaskMarkers;
   dates: TaskDates;
   children: TaskItem[];
@@ -378,6 +386,7 @@ function toTask(node: OutlineNode): TaskItem | null {
     status: m[1],
     text: cleanTitle(body),
     notes: node.notes.slice(),
+    noteLines: node.noteLines.slice(),
     markers: parseMarkers(node.raw),
     dates: parseTaskDates(body),
     children: collectFrom(node.children),
@@ -1117,4 +1126,108 @@ export function tableToMarkdown(headers: string[], rows: string[][]): string {
   out.push("|" + headers.map(() => "---").join("|") + "|");
   for (const r of rows) out.push("| " + r.map(mdCell).join(" | ") + " |");
   return out.join("\n");
+}
+
+// ================================================================== //
+// custom columns (v0.0.8) — pure note-key parsing + inheritance
+// ================================================================== //
+
+/** One custom column definition. Kept structurally compatible with model.ts. */
+export interface ColumnDef {
+  id: string;
+  key: string;
+  label?: string;
+  visible?: boolean;
+  previousKeys?: string[];
+}
+
+/** Parsed value for one column on one project/task. */
+export interface ColumnValue {
+  value: string;
+  /** The key actually found in the note (may be a previous key). */
+  sourceKey: string;
+  /** True when sourceKey !== the column's current key (needs lazy migration). */
+  pending: boolean;
+}
+
+/**
+ * Parse gogoga notes of the form `键：值` / `键: 值`.
+ * Full-width and half-width colons both count. Exact key match only:
+ * a column keyed "负责人" does NOT match "owner". Previous keys are tried
+ * in order (most recent first) when the current key is absent.
+ * Same key appearing twice -> last one wins. Empty value -> absent.
+ */
+export function parseColumnNotes(
+  notes: string[],
+  columns: ColumnDef[]
+): Record<string, ColumnValue> {
+  const out: Record<string, ColumnValue> = {};
+  if (!Array.isArray(notes) || !Array.isArray(columns)) return out;
+  const pairs: Array<{ key: string; value: string }> = [];
+  for (const raw of notes) {
+    const line = String(raw ?? "").trim();
+    if (!line) continue;
+    const m = /^([^：:]{1,24})[：:]\s*(.*)$/.exec(line);
+    if (!m) continue;
+    const key = m[1].trim();
+    const value = m[2].trim();
+    if (!key) continue;
+    pairs.push({ key, value });
+  }
+  const find = (col: ColumnDef): { key: string; value: string } | null => {
+    const keys = [col.key, ...(col.previousKeys || [])];
+    let hit: { key: string; value: string } | null = null;
+    for (const k of keys) {
+      for (const p of pairs) {
+        if (p.key === k && p.value !== "") hit = p; // last wins
+      }
+      if (hit) break;
+    }
+    return hit;
+  };
+  for (const col of columns) {
+    const hit = find(col);
+    if (hit) {
+      out[col.id] = {
+        value: hit.value,
+        sourceKey: hit.key,
+        pending: hit.key !== col.key,
+      };
+    }
+  }
+  return out;
+}
+
+/**
+ * Merge inherited defaults with own explicit values: own wins when present,
+ * inherited values pass through only where own has no value. Parent never
+ * reads child — callers pass the result down, never up.
+ */
+export function resolveInherited(
+  inherited: Record<string, ColumnValue>,
+  own: Record<string, ColumnValue>
+): Record<string, ColumnValue> {
+  const out: Record<string, ColumnValue> = {};
+  for (const k of Object.keys(inherited || {})) out[k] = inherited[k];
+  for (const k of Object.keys(own || {})) out[k] = own[k];
+  return out;
+}
+
+/**
+ * Rename a note key in an array of already-cleaned note strings.
+ * `from` must match exactly; `to` replaces it (preserving the colon style of
+ * the original line). Does not touch unrelated lines.
+ */
+export function renameKeyInNotes(notes: string[], from: string, to: string): string[] {
+  if (!Array.isArray(notes) || !from || !to || from === to) return (notes || []).slice();
+  return notes.map((raw) => {
+    const line = String(raw ?? "");
+    // Preserve the original leading indent, "> " gogoga quote prefix,
+    // colon style and spacing after the colon.
+    const lead = /^(\s*(?:>\s?)?)/.exec(line)?.[1] || "";
+    const body = line.slice(lead.length);
+    const m = /^([^：:]{1,24})([：:]\s*)(.*)$/.exec(body);
+    if (!m || m[1].trim() !== from) return raw;
+    return lead + to + m[2] + m[3];
+  });
 }
