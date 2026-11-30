@@ -57,8 +57,8 @@ function cleanNote(input) {
   s = s.replace(/\[([^\]]+)\]\([^)]*\)/g, "$1");
   return s.trim();
 }
-function indentOf(line) {
-  const m = /^([ \t]*)/.exec(line);
+function indentOf(line2) {
+  const m = /^([ \t]*)/.exec(line2);
   if (!m)
     return 0;
   const ws = m[1];
@@ -71,13 +71,13 @@ function newId() {
   seq += 1;
   return "n" + seq;
 }
-function makeNode(raw, level, line, parent, titleOverride) {
+function makeNode(raw, level, line2, parent, titleOverride) {
   const node = {
     id: newId(),
     title: titleOverride !== void 0 ? titleOverride : cleanTitle(raw),
     raw,
     level,
-    line,
+    line: line2,
     notes: [],
     noteLines: [],
     children: [],
@@ -115,9 +115,9 @@ function parseOutline(text) {
   let lastNode = root;
   let fence = null;
   for (let i = offset; i < lines.length; i += 1) {
-    const line = lines[i];
+    const line2 = lines[i];
     const lineNo = i;
-    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line2);
     if (fenceMatch) {
       const mark = fenceMatch[1][0];
       if (fence === null)
@@ -128,11 +128,11 @@ function parseOutline(text) {
     }
     if (fence !== null)
       continue;
-    if (line.trim() === "")
+    if (line2.trim() === "")
       continue;
-    if (/^\s*%%[\s\S]*%%\s*$/.test(line))
+    if (/^\s*%%[\s\S]*%%\s*$/.test(line2))
       continue;
-    const hm = /^(#{1,6})\s+(.*)$/.exec(line);
+    const hm = /^(#{1,6})\s+(.*)$/.exec(line2);
     if (hm) {
       const level = hm[1].length;
       const title = cleanTitle(hm[2]);
@@ -151,9 +151,9 @@ function parseOutline(text) {
       headingCount += 1;
       continue;
     }
-    const lm = /^([ \t]*)(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line);
+    const lm = /^([ \t]*)(?:[-*+]|\d+[.)])\s+(.*)$/.exec(line2);
     if (lm) {
-      const indent = indentOf(line);
+      const indent = indentOf(line2);
       const title = cleanTitle(lm[2]);
       let parent = root;
       for (let k = listStack.length - 1; k >= 0; k -= 1) {
@@ -179,7 +179,7 @@ function parseOutline(text) {
       listCount += 1;
       continue;
     }
-    const note = cleanNote(line);
+    const note = cleanNote(line2);
     if (note.trim() !== "") {
       lastNode.notes.push(note);
       lastNode.noteLines.push(lineNo);
@@ -187,18 +187,18 @@ function parseOutline(text) {
   }
   return { root, fileTitle, headingCount, listCount };
 }
-function findNodeByLine(root, line) {
-  if (root.line === line)
+function findNodeByLine(root, line2) {
+  if (root.line === line2)
     return root;
   for (const c of root.children) {
-    const hit = findNodeByLine(c, line);
+    const hit = findNodeByLine(c, line2);
     if (hit)
       return hit;
   }
   return null;
 }
-function findNodeAtLine(root, line) {
-  const at = Math.max(0, Math.floor(Number(line) || 0));
+function findNodeAtLine(root, line2) {
+  const at = Math.max(0, Math.floor(Number(line2) || 0));
   let best = root;
   const walk = (n) => {
     if (n.line <= at && n.line >= best.line)
@@ -399,8 +399,8 @@ function resolveRange(text, sub) {
   let blockLine = -1;
   let fence = null;
   for (let i = frontmatterLineCount(lines); i < n; i += 1) {
-    const line = lines[i];
-    const f = /^\s*(`{3,}|~{3,})/.exec(line);
+    const line2 = lines[i];
+    const f = /^\s*(`{3,}|~{3,})/.exec(line2);
     if (f) {
       const mark = f[1][0];
       if (fence === null)
@@ -412,14 +412,14 @@ function resolveRange(text, sub) {
     if (fence !== null)
       continue;
     if (sub.block) {
-      const bm = /(?:^|\s)\^([A-Za-z0-9-]+)\s*$/.exec(line);
+      const bm = /(?:^|\s)\^([A-Za-z0-9-]+)\s*$/.exec(line2);
       if (bm && bm[1] === sub.block) {
         blockLine = i;
         break;
       }
       continue;
     }
-    const hm = /^(#{1,6})\s+(.+)$/.exec(line);
+    const hm = /^(#{1,6})\s+(.+)$/.exec(line2);
     if (hm)
       heads.push({ line: i, level: hm[1].length, text: headingName(hm[2]) });
   }
@@ -465,91 +465,136 @@ function resolveRange(text, sub) {
     }
   };
 }
-function parseColumnNotes(notes, columns) {
-  const out = {};
-  if (!Array.isArray(notes) || !Array.isArray(columns))
-    return out;
-  const pairs = [];
-  for (const raw of notes) {
-    const line = String(raw != null ? raw : "").trim();
-    if (!line)
-      continue;
-    const m = /^([^：:]{1,24})[：:]\s*(.*)$/.exec(line);
-    if (!m)
-      continue;
-    const key = m[1].trim();
-    const value = m[2].trim();
-    if (!key)
-      continue;
-    pairs.push({ key, value });
+function parseLinks(text) {
+  const out = [];
+  const re = /\[\[([^\]]+)\]\]/g;
+  let m;
+  while ((m = re.exec(String(text != null ? text : ""))) !== null) {
+    const inner = m[1].split("|")[0].trim();
+    if (inner)
+      out.push("[[" + inner + "]]");
   }
-  const find = (col) => {
-    const keys = [col.key, ...col.previousKeys || []];
-    let hit = null;
-    for (const k of keys) {
-      for (const p of pairs) {
-        if (p.key === k && p.value !== "")
-          hit = p;
-      }
-      if (hit)
-        break;
+  return out;
+}
+function headingTree(text, noteName) {
+  const lines = String(text != null ? text : "").split(/\r?\n/);
+  const roots = [];
+  const stack = [];
+  const nm = String(noteName != null ? noteName : "").trim();
+  let fence = null;
+  for (let i = frontmatterLineCount(lines); i < lines.length; i += 1) {
+    const line2 = lines[i];
+    const f = /^\s*(`{3,}|~{3,})/.exec(line2);
+    if (f) {
+      const mark = f[1][0];
+      if (fence === null)
+        fence = mark;
+      else if (fence === mark)
+        fence = null;
+      continue;
     }
-    return hit;
+    if (fence !== null)
+      continue;
+    const hm = /^(#{1,6})\s+(.+)$/.exec(line2);
+    if (!hm)
+      continue;
+    const level = hm[1].length;
+    const title = headingName(hm[2]);
+    if (!title)
+      continue;
+    const node = {
+      title,
+      level,
+      line: i,
+      link: nm ? "[[" + nm + "#" + title + "]]" : "[[#" + title + "]]",
+      children: []
+    };
+    while (stack.length && stack[stack.length - 1].level >= level)
+      stack.pop();
+    if (stack.length)
+      stack[stack.length - 1].children.push(node);
+    else
+      roots.push(node);
+    stack.push(node);
+  }
+  return roots;
+}
+function pruneEmptyHeadings(text, nodes) {
+  const lines = String(text != null ? text : "").split(/\r?\n/);
+  const taskLine = /^\s*[-*+]\s+\[[ xX\/\-?>!]\]/;
+  const nextHeading = (idx) => {
+    for (let j = idx + 1; j < lines.length; j += 1) {
+      if (/^#{1,6}\s+/.test(lines[j]))
+        return j;
+    }
+    return lines.length;
   };
-  for (const col of columns) {
-    const hit = find(col);
-    if (hit) {
-      out[col.id] = {
-        value: hit.value,
-        sourceKey: hit.key,
-        pending: hit.key !== col.key
-      };
+  const walk = (list) => {
+    const out = [];
+    for (const n of list) {
+      const children = walk(n.children || []);
+      const end = n.children && n.children.length ? n.children[0].line : nextHeading(n.line);
+      let direct = false;
+      for (let j = n.line + 1; j < end; j += 1) {
+        if (taskLine.test(lines[j])) {
+          direct = true;
+          break;
+        }
+      }
+      if (direct || children.length)
+        out.push({ ...n, children });
     }
+    return out;
+  };
+  return walk(nodes || []);
+}
+function compactNumber(full) {
+  const parts = String(full || "").split(".").filter(Boolean);
+  if (!parts.length)
+    return "";
+  if (parts.length <= 3)
+    return parts.join(".");
+  return parts[0] + "." + parts[1] + "..." + parts[parts.length - 1];
+}
+function refreshAncestors(ancestors) {
+  for (let i = ancestors.length - 1; i >= 0; i -= 1) {
+    const p = ancestors[i];
+    if (p.children.length)
+      p.done = p.children.every((c) => c.done);
   }
-  return out;
-}
-function resolveInherited(inherited, own) {
-  const out = {};
-  for (const k of Object.keys(inherited || {}))
-    out[k] = inherited[k];
-  for (const k of Object.keys(own || {}))
-    out[k] = own[k];
-  return out;
-}
-function renameKeyInNotes(notes, from, to) {
-  if (!Array.isArray(notes) || !from || !to || from === to)
-    return (notes || []).slice();
-  return notes.map((raw) => {
-    var _a;
-    const line = String(raw != null ? raw : "");
-    const lead = ((_a = /^(\s*(?:>\s?)?)/.exec(line)) == null ? void 0 : _a[1]) || "";
-    const body = line.slice(lead.length);
-    const m = /^([^：:]{1,24})([：:]\s*)(.*)$/.exec(body);
-    if (!m || m[1].trim() !== from)
-      return raw;
-    return lead + to + m[2] + m[3];
-  });
 }
 
 // model.ts
+function normalizeNoteName(raw) {
+  let s = String(raw == null ? "" : raw).trim();
+  const wiki = /^\[\[([^\]]*)\]\]$/.exec(s);
+  if (wiki)
+    s = wiki[1];
+  const pipe = s.indexOf("|");
+  if (pipe >= 0)
+    s = s.slice(0, pipe);
+  const hash = s.indexOf("#");
+  if (hash >= 0)
+    s = s.slice(0, hash);
+  s = s.replace(/\.md$/i, "").trim();
+  return s.split("/").pop() || s;
+}
 function makeSettings() {
   return {
     projects: [],
     taskOrder: {},
     emptyTaskMode: "include",
     sortDoneLast: false,
-    columns: [],
-    columnDisplayMode: "inline"
+    expandHeadings: false,
+    pinned: [],
+    headingBefore: null,
+    archived: [],
+    deleted: [],
+    deletedRetentionDays: 30,
+    syncNote: "Task List Projector设置同步",
+    syncNotePath: "",
+    syncAt: 0
   };
-}
-function getColumnDisplayMode(s) {
-  return s.columnDisplayMode === "hover" ? "hover" : "inline";
-}
-function getColumns(s) {
-  return Array.isArray(s.columns) ? s.columns : [];
-}
-function getVisibleColumns(s) {
-  return getColumns(s).filter((c) => c.visible !== false);
 }
 function getEmptyTaskMode(s) {
   return s.emptyTaskMode === "exclude" ? "exclude" : "include";
@@ -557,13 +602,26 @@ function getEmptyTaskMode(s) {
 function getSortDoneLast(s) {
   return s.sortDoneLast === true;
 }
+function getExpandHeadings(s) {
+  return s.expandHeadings === true;
+}
+function getPinned(s) {
+  return Array.isArray(s.pinned) ? s.pinned : [];
+}
 var counter = 0;
 function makeId() {
   counter += 1;
   return "p" + Date.now().toString(36) + counter.toString(36);
 }
-function newProject(name, link) {
-  return { id: makeId(), name: String(name || "").trim(), link: String(link || "").trim(), children: [], collapsed: false };
+function newProject(name, link, auto = false) {
+  return {
+    id: makeId(),
+    name: String(name || "").trim(),
+    link: String(link || "").trim(),
+    children: [],
+    collapsed: false,
+    auto
+  };
 }
 function displayName(item) {
   if (item.name && item.name.trim())
@@ -608,13 +666,6 @@ function updateProject(settings, id, data) {
     return false;
   hit.item.name = String(data.name || "").trim();
   hit.item.link = String(data.link || "").trim();
-  return true;
-}
-function removeProject(settings, id) {
-  const hit = locate(settings.projects, id);
-  if (!hit)
-    return false;
-  hit.arr.splice(hit.idx, 1);
   return true;
 }
 function reorder(settings, fromId, toId) {
@@ -675,20 +726,13 @@ function normalizeSettings(raw) {
       if (seen.has(id))
         id = makeId();
       seen.add(id);
-      const notes = {};
-      if (o.notes && typeof o.notes === "object") {
-        for (const [k, v2] of Object.entries(o.notes)) {
-          if (typeof k === "string" && k && typeof v2 === "string")
-            notes[k] = v2;
-        }
-      }
       arr.push({
         id,
         name: typeof o.name === "string" ? o.name : "",
         link: typeof o.link === "string" ? o.link : "",
         children: Array.isArray(o.children) ? clean(o.children, seen) : [],
         collapsed: o.collapsed === true,
-        notes
+        auto: o.auto === true
       });
     }
     return arr;
@@ -697,29 +741,51 @@ function normalizeSettings(raw) {
   const rawMode = raw.emptyTaskMode;
   out.emptyTaskMode = rawMode === "exclude" ? "exclude" : "include";
   out.sortDoneLast = raw.sortDoneLast === true;
-  out.columnDisplayMode = raw.columnDisplayMode === "hover" ? "hover" : "inline";
-  const rawCols = raw.columns;
-  if (Array.isArray(rawCols)) {
-    const seenIds = /* @__PURE__ */ new Set();
-    for (const v of rawCols) {
+  out.expandHeadings = raw.expandHeadings === true;
+  const seenOther = /* @__PURE__ */ new Set();
+  const rawBefore = raw.headingBefore;
+  out.headingBefore = Array.isArray(rawBefore) ? clean(rawBefore, seenOther) : null;
+  const rawArchived = raw.archived;
+  out.archived = Array.isArray(rawArchived) ? clean(rawArchived, seenOther) : [];
+  const rawDeleted = raw.deleted;
+  if (Array.isArray(rawDeleted)) {
+    for (const v of rawDeleted) {
       if (!v || typeof v !== "object")
         continue;
       const o = v;
-      let id = typeof o.id === "string" && o.id ? o.id : makeId();
-      if (seenIds.has(id))
-        id = makeId();
-      seenIds.add(id);
-      const key = typeof o.key === "string" ? o.key.trim() : "";
-      if (!key)
+      if (!o.item || typeof o.item !== "object")
         continue;
-      const prev = Array.isArray(o.previousKeys) ? o.previousKeys.filter((k) => typeof k === "string" && !!k) : [];
-      out.columns.push({
-        id,
-        key,
-        label: typeof o.label === "string" && o.label ? o.label : key,
-        visible: o.visible !== false,
-        previousKeys: prev
+      const one = clean([o.item], seenOther);
+      if (!one.length)
+        continue;
+      out.deleted.push({
+        item: one[0],
+        at: typeof o.at === "number" && Number.isFinite(o.at) ? o.at : Date.now()
       });
+    }
+  }
+  const days = raw.deletedRetentionDays;
+  out.deletedRetentionDays = typeof days === "number" && Number.isFinite(days) && days >= 0 ? Math.floor(days) : 30;
+  const note = raw.syncNote;
+  out.syncNote = normalizeNoteName(note) || "Task List Projector设置同步";
+  const notePath = raw.syncNotePath;
+  out.syncNotePath = typeof notePath === "string" && notePath.trim() ? notePath.trim() : "";
+  const at = raw.syncAt;
+  out.syncAt = typeof at === "number" && Number.isFinite(at) ? at : 0;
+  const rawPinned = raw.pinned;
+  if (Array.isArray(rawPinned)) {
+    const seen = /* @__PURE__ */ new Set();
+    for (const v of rawPinned) {
+      if (!v || typeof v !== "object")
+        continue;
+      const o = v;
+      const pid = typeof o.projectId === "string" ? o.projectId : "";
+      const line2 = typeof o.line === "number" && Number.isFinite(o.line) ? Math.max(0, Math.floor(o.line)) : -1;
+      if (!pid || line2 < 0)
+        continue;
+      const id = typeof o.id === "string" && o.id && !seen.has(o.id) ? o.id : makeId();
+      seen.add(id);
+      out.pinned.push({ id, projectId: pid, line: line2, text: typeof o.text === "string" ? o.text : "" });
     }
   }
   const rawOrders = raw.taskOrder;
@@ -740,89 +806,371 @@ function setTaskOrder(settings, id, lines) {
     settings.taskOrder = {};
   settings.taskOrder[id] = lines.filter((v) => typeof v === "number" && Number.isFinite(v));
 }
-function addColumn(settings, key, label) {
-  const k = String(key || "").trim();
-  if (!k)
-    return null;
-  if (!settings.columns)
-    settings.columns = [];
-  if (settings.columns.some((c) => c.key === k))
-    return null;
-  const col = {
-    id: makeId(),
-    key: k,
-    label: label && String(label).trim() || k,
-    visible: true,
-    previousKeys: []
+function pinTask(settings, projectId, line2, text) {
+  if (!settings.pinned)
+    settings.pinned = [];
+  if (settings.pinned.some((p) => p.projectId === projectId && p.line === line2))
+    return false;
+  settings.pinned.push({ id: makeId(), projectId, line: line2, text: String(text || "") });
+  return true;
+}
+function unpinTask(settings, projectId, line2) {
+  if (!settings.pinned)
+    return false;
+  const before = settings.pinned.length;
+  settings.pinned = settings.pinned.filter((p) => !(p.projectId === projectId && p.line === line2));
+  return settings.pinned.length !== before;
+}
+function isPinned(settings, projectId, line2) {
+  return getPinned(settings).some((p) => p.projectId === projectId && p.line === line2);
+}
+function setAutoChildren(item, children) {
+  const manual = item.children.filter((c) => !c.auto);
+  item.children = children.concat(manual);
+  item.collapsed = false;
+}
+function cloneTree(list) {
+  return JSON.parse(JSON.stringify(list || []));
+}
+function containsId(item, id) {
+  if (item.id === id)
+    return true;
+  return (item.children || []).some((c) => containsId(c, id));
+}
+function dropPinsFor(settings, item) {
+  if (!settings.pinned)
+    return;
+  settings.pinned = settings.pinned.filter((p) => !containsId(item, p.projectId));
+}
+function snapshotBeforeHeadings(settings) {
+  if (settings.headingBefore && settings.headingBefore.length)
+    return false;
+  settings.headingBefore = cloneTree(settings.projects);
+  return true;
+}
+function restoreBeforeHeadings(settings) {
+  if (!settings.headingBefore)
+    return false;
+  settings.projects = cloneTree(settings.headingBefore);
+  settings.headingBefore = null;
+  return true;
+}
+function collapseAutoChildren(settings) {
+  let n = 0;
+  const walk = (list) => {
+    for (const it of list) {
+      if (it.children.length) {
+        const kept = it.children.filter((c) => !c.auto);
+        if (kept.length !== it.children.length)
+          n += 1;
+        it.children = kept;
+      }
+      walk(it.children);
+    }
   };
-  settings.columns.push(col);
-  return col;
+  walk(settings.projects);
+  return n;
 }
-function removeColumn(settings, id) {
-  const cols = getColumns(settings);
-  const idx = cols.findIndex((c) => c.id === id);
-  if (idx < 0)
-    return false;
-  cols.splice(idx, 1);
-  return true;
+function getArchived(settings) {
+  return Array.isArray(settings.archived) ? settings.archived : [];
 }
-function renameColumn(settings, id, newKey) {
-  const col = getColumns(settings).find((c) => c.id === id);
-  const k = String(newKey || "").trim();
-  if (!col || !k || col.key === k)
-    return null;
-  const old = col.key;
-  if (!col.previousKeys)
-    col.previousKeys = [];
-  if (!col.previousKeys.includes(old))
-    col.previousKeys.unshift(old);
-  col.key = k;
-  if (!col.label || col.label === old)
-    col.label = k;
-  return old;
+function getDeleted(settings) {
+  return Array.isArray(settings.deleted) ? settings.deleted : [];
 }
-function setColumnVisible(settings, id, visible) {
-  const col = getColumns(settings).find((c) => c.id === id);
-  if (!col)
-    return false;
-  col.visible = visible !== false;
-  return true;
-}
-function reorderColumns(settings, fromId, toId) {
-  if (fromId === toId)
-    return false;
-  const cols = getColumns(settings);
-  const from = cols.findIndex((c) => c.id === fromId);
-  const to = cols.findIndex((c) => c.id === toId);
-  if (from < 0 || to < 0)
-    return false;
-  const [moved] = cols.splice(from, 1);
-  cols.splice(to, 0, moved);
-  return true;
-}
-function setProjectNote(settings, projectId, key, value) {
-  const hit = locate(settings.projects, projectId);
+function archiveProject(settings, id) {
+  const hit = locate(settings.projects, id);
   if (!hit)
     return false;
-  if (!hit.item.notes)
-    hit.item.notes = {};
-  const v = String(value != null ? value : "").trim();
-  if (v)
-    hit.item.notes[key] = v;
-  else
-    delete hit.item.notes[key];
+  const [item] = hit.arr.splice(hit.idx, 1);
+  if (!settings.archived)
+    settings.archived = [];
+  settings.archived.push(item);
+  dropPinsFor(settings, item);
   return true;
 }
-function renameProjectNoteKey(settings, projectId, from, to) {
-  const hit = locate(settings.projects, projectId);
-  if (!hit || !hit.item.notes || !from || !to || from === to)
+function restoreArchived(settings, id) {
+  const list = getArchived(settings);
+  const idx = list.findIndex((it) => it.id === id || containsId(it, id));
+  if (idx < 0)
     return false;
-  if (!Object.prototype.hasOwnProperty.call(hit.item.notes, from))
-    return false;
-  const v = hit.item.notes[from];
-  delete hit.item.notes[from];
-  hit.item.notes[to] = v;
+  const [item] = list.splice(idx, 1);
+  settings.projects.push(item);
   return true;
+}
+function trashProject(settings, id, now = Date.now()) {
+  const hit = locate(settings.projects, id);
+  if (!hit)
+    return false;
+  const [item] = hit.arr.splice(hit.idx, 1);
+  if (!settings.deleted)
+    settings.deleted = [];
+  settings.deleted.push({ item, at: now });
+  dropPinsFor(settings, item);
+  return true;
+}
+function pruneDeleted(settings, now = Date.now()) {
+  const list = getDeleted(settings);
+  const days = typeof settings.deletedRetentionDays === "number" ? settings.deletedRetentionDays : 30;
+  if (days <= 0)
+    return 0;
+  const cutoff = now - days * 864e5;
+  const keep = list.filter((d) => d.at >= cutoff);
+  const dropped = list.length - keep.length;
+  settings.deleted = keep;
+  return dropped;
+}
+function restoreDeleted(settings, id) {
+  const list = getDeleted(settings);
+  const idx = list.findIndex((d) => d.item.id === id || containsId(d.item, id));
+  if (idx < 0)
+    return false;
+  const [entry] = list.splice(idx, 1);
+  settings.projects.push(entry.item);
+  return true;
+}
+function allProjectTrees(settings) {
+  const out = [settings.projects];
+  if (settings.headingBefore)
+    out.push(settings.headingBefore);
+  if (settings.archived)
+    out.push(settings.archived);
+  for (const d of getDeleted(settings))
+    out.push([d.item]);
+  return out;
+}
+function stripMd(p) {
+  return String(p || "").replace(/\.md$/i, "");
+}
+function renameLinkedNotes(settings, oldPath, newPath) {
+  const oldFull = stripMd(oldPath);
+  const newFull = stripMd(newPath);
+  const oldBase = oldFull.split("/").pop() || oldFull;
+  const newBase = newFull.split("/").pop() || newFull;
+  if (!oldFull || !newFull || oldFull === newFull)
+    return 0;
+  let changed = 0;
+  const rewrite = (link) => {
+    const m = /^\[\[([^\]]+)\]\]$/.exec(String(link || "").trim());
+    if (!m)
+      return link;
+    const inner = m[1];
+    const pipe = inner.indexOf("|");
+    const target = pipe >= 0 ? inner.slice(0, pipe) : inner;
+    const alias = pipe >= 0 ? inner.slice(pipe) : "";
+    const hash = target.indexOf("#");
+    const part = hash >= 0 ? target.slice(0, hash) : target;
+    const rest = hash >= 0 ? target.slice(hash) : "";
+    const plain = stripMd(part.trim());
+    let next = "";
+    if (plain === oldFull || plain.startsWith(oldFull + "/")) {
+      next = newFull + plain.slice(oldFull.length);
+    } else if (plain === oldBase && newBase !== oldBase) {
+      next = newBase;
+    } else {
+      return link;
+    }
+    changed += 1;
+    return "[[" + next + rest + alias + "]]";
+  };
+  const walk = (list) => {
+    for (const it of list) {
+      if (it.link)
+        it.link = rewrite(it.link);
+      walk(it.children || []);
+    }
+  };
+  for (const tree of allProjectTrees(settings))
+    walk(tree);
+  return changed;
+}
+
+// mirror.ts
+var DEFAULT_SYNC_NOTE = "Task List Projector设置同步.md";
+var ID_MARK = /<!--\s*tlp:id=([A-Za-z0-9_-]+)\s*-->/;
+var WIKI = /\[\[([^\]]+)\]\]/;
+function rows(list, depth, out) {
+  for (const it of list) {
+    out.push({
+      id: it.id,
+      link: it.link || "",
+      indent: depth * 2,
+      text: it.name || "",
+      at: 0
+    });
+    rows(it.children || [], depth + 1, out);
+  }
+}
+function line(row, prefix = "") {
+  const body = row.link || (row.text ? "（手工行：" + row.text + "）" : "（手工行）");
+  return "-".repeat(1) + " ".repeat(1 + row.indent) + body + " <!-- tlp:id=" + row.id + " -->" + prefix;
+}
+function preserveFrontmatter(existing, body) {
+  const old = String(existing || "");
+  const m = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(old);
+  if (!m)
+    return body;
+  const nl = old.indexOf("\r\n") >= 0 ? "\r\n" : "\n";
+  return m[0].replace(/\r?\n/g, nl) + body.replace(/\n/g, nl);
+}
+function serializeMirror(settings) {
+  const cur = [];
+  rows(settings.projects, 0, cur);
+  const arc = [];
+  rows(getArchived(settings), 0, arc);
+  const before = [];
+  rows(settings.headingBefore || [], 0, before);
+  const del = getDeleted(settings).map((d) => {
+    const o = [];
+    rows([d.item], 0, o);
+    return { ...o[0], at: d.at };
+  });
+  const pinned = getPinned(settings).map((p) => ({
+    id: p.projectId,
+    link: "",
+    indent: 0,
+    text: p.text || "",
+    at: p.line
+  }));
+  const days = typeof settings.deletedRetentionDays === "number" ? settings.deletedRetentionDays : 30;
+  const out = [
+    "# Task List Projector 设置同步",
+    "",
+    "> 本笔记由插件自动写入。手动改下面 `[[笔记名]]` 的名字并保存，插件会把新链接反向同步回 data.json，任务不会断联；`<!-- tlp:id=... -->` 是匹配用的身份标记，请勿删除。",
+    "",
+    "## 置顶项目"
+  ];
+  if (!pinned.length)
+    out.push("（无）");
+  for (const p of pinned) {
+    out.push("- 原项目 `" + p.id + "` · 行 " + (p.at + 1) + " · " + (p.text || "（任务文本缺失）"));
+  }
+  out.push("", "## 当前项目");
+  if (!cur.length)
+    out.push("（无）");
+  for (const r of cur)
+    out.push(line(r));
+  out.push("", "## 存档项目");
+  if (!arc.length)
+    out.push("（无）");
+  for (const r of arc)
+    out.push(line(r));
+  out.push("", "## 已删除项目（保留 " + days + " 天，0 = 永久保留）");
+  if (!del.length)
+    out.push("（无）");
+  for (const r of del) {
+    out.push(line({ ...r, indent: 0 }, " · 删除于 " + new Date(r.at).toLocaleDateString("zh-CN")));
+  }
+  out.push("", "## 标题拆分前状态");
+  if (!before.length)
+    out.push("（无）");
+  for (const r of before)
+    out.push(line(r));
+  out.push("", "## 设置");
+  out.push("- 同步笔记：" + (settings.syncNote || DEFAULT_SYNC_NOTE));
+  out.push("- 已删除项目保留天数：" + days);
+  out.push("- 标题拆分为嵌套子项：" + (settings.expandHeadings ? "开" : "关"));
+  out.push("");
+  return out.join("\n");
+}
+function parseMirror(text) {
+  const out = {
+    pinned: [],
+    current: [],
+    archived: [],
+    deleted: [],
+    headingBefore: [],
+    retentionDays: 30
+  };
+  const lines = String(text || "").split(/\r?\n/);
+  let section = "";
+  for (const raw of lines) {
+    if (/^##\s+/.test(raw)) {
+      section = raw.replace(/^##\s+/, "").trim();
+      continue;
+    }
+    const idm = ID_MARK.exec(raw);
+    if (!idm)
+      continue;
+    const wm = WIKI.exec(raw);
+    const row = {
+      id: idm[1],
+      link: wm ? "[[" + wm[1] + "]]" : "",
+      indent: Math.max(0, (raw.match(/^\s*/) || [""])[0].replace(/\t/g, "  ").length - 2),
+      text: "",
+      at: 0
+    };
+    if (section.indexOf("当前项目") >= 0)
+      out.current.push(row);
+    else if (section.indexOf("存档项目") >= 0)
+      out.archived.push(row);
+    else if (section.indexOf("已删除项目") >= 0)
+      out.deleted.push(row);
+    else if (section.indexOf("标题拆分前状态") >= 0)
+      out.headingBefore.push(row);
+  }
+  const dm = /保留\s*(\d+)\s*天/.exec(String(text || ""));
+  if (dm)
+    out.retentionDays = Number(dm[1]);
+  return out;
+}
+function findProject(list, id) {
+  for (const it of list) {
+    if (it.id === id)
+      return it;
+    const deep = findProject(it.children || [], id);
+    if (deep)
+      return deep;
+  }
+  return null;
+}
+function rebuildTree(rows2) {
+  const root = [];
+  const stack = [{ indent: -2, children: root }];
+  for (const r of rows2) {
+    while (stack.length > 1 && stack[stack.length - 1].indent >= r.indent)
+      stack.pop();
+    const item = {
+      id: r.id,
+      name: "",
+      link: r.link,
+      children: [],
+      collapsed: false,
+      auto: false
+    };
+    stack[stack.length - 1].children.push(item);
+    stack.push({ indent: r.indent, children: item.children });
+  }
+  return root;
+}
+function applyMirror(settings, text) {
+  const data = parseMirror(text);
+  const changes = [];
+  const apply = (rows2, trees) => {
+    for (const r of rows2) {
+      if (!r.link)
+        continue;
+      for (const tree of trees) {
+        const hit = findProject(tree, r.id);
+        if (hit && hit.link !== r.link) {
+          hit.link = r.link;
+          changes.push(r.id + ": " + r.link);
+          break;
+        }
+      }
+    }
+  };
+  apply(data.current, [settings.projects]);
+  apply(data.archived, getArchived(settings));
+  apply(data.deleted, getDeleted(settings).map((d) => [d.item]));
+  if (!settings.headingBefore && data.headingBefore.length) {
+    settings.headingBefore = rebuildTree(data.headingBefore);
+    changes.push("标题拆分前状态已恢复");
+  }
+  if (data.retentionDays !== settings.deletedRetentionDays) {
+    settings.deletedRetentionDays = data.retentionDays;
+    changes.push("保留天数 " + data.retentionDays);
+  }
+  return changes;
 }
 
 // main.ts
@@ -837,6 +1185,47 @@ function clearDocCache(path) {
 }
 function newlineOf(text) {
   return text.indexOf(String.fromCharCode(13)) >= 0 ? String.fromCharCode(13, 10) : String.fromCharCode(10);
+}
+async function syncFileFor(app, settings) {
+  const picked = String(settings.syncNotePath || "").trim();
+  if (picked) {
+    const direct = app.vault.getAbstractFileByPath(picked);
+    if (direct instanceof import_obsidian.TFile)
+      return direct;
+    const alt = app.vault.getAbstractFileByPath(picked.endsWith(".md") ? picked : picked + ".md");
+    if (alt instanceof import_obsidian.TFile)
+      return alt;
+  }
+  const name = normalizeNoteName(settings.syncNote || DEFAULT_SYNC_NOTE);
+  if (!name)
+    return null;
+  const hits = app.vault.getMarkdownFiles().filter((f) => f.basename === name || f.path === name || f.path === name + ".md");
+  if (hits.length > 1) {
+    for (const f of hits) {
+      try {
+        const t = await app.vault.cachedRead(f);
+        if (t.indexOf("tlp:id=") >= 0 || t.indexOf("# Task List Projector 设置同步") >= 0)
+          return f;
+      } catch (_e) {
+      }
+    }
+    hits.sort((a, b) => a.path.length - b.path.length);
+    return hits[0];
+  }
+  if (hits.length)
+    return hits[0];
+  const found = fileFor(app, name, "");
+  return found && found.extension === "md" ? found : null;
+}
+function isSyncNotePath(path, settings) {
+  const picked = String(settings.syncNotePath || "").trim();
+  if (picked)
+    return path === picked || path === picked.replace(/\.md$/i, "") + ".md";
+  const name = normalizeNoteName(settings.syncNote || DEFAULT_SYNC_NOTE);
+  if (!name || !/\.md$/i.test(path))
+    return false;
+  const base = path.split("/").pop() || path;
+  return base === name + ".md" || path === name + ".md";
 }
 function fileFor(app, path, source) {
   try {
@@ -862,7 +1251,7 @@ async function docFor(app, file) {
   docCache.set(file.path, doc);
   return doc;
 }
-async function loadPreview(app, link, source, mode = "include", columns = [], projectNotes = {}) {
+async function loadPreview(app, link, source, mode = "include") {
   const empty = { link, file: null, text: "", tasks: [] };
   if (!link || !link.trim())
     return empty;
@@ -879,20 +1268,10 @@ async function loadPreview(app, link, source, mode = "include", columns = [], pr
       return { ...empty, file, text: doc.text };
     const items = r.range.kind === "block" ? tasksInBlock(doc.outline.root, r.range.start, r.range.end) : tasksInRange(doc.outline.root, r.range.start, r.range.end);
     const lines = doc.text.split(/\r?\n/);
-    const projectNoteLines = Object.keys(projectNotes || {}).filter((k) => !!projectNotes[k]).map((k) => k + "：" + projectNotes[k]);
-    const topInherited = parseColumnNotes(projectNoteLines, columns);
-    const conv = (list, inherited) => {
+    const conv = (list, parent) => {
       const out = [];
       for (const t of list) {
-        const own = parseColumnNotes(t.notes, columns);
-        const values = resolveInherited(inherited, own);
-        const children = conv(t.children, values);
-        if (mode === "exclude" && !t.text.trim()) {
-          for (const child of children)
-            out.push(child);
-          continue;
-        }
-        out.push({
+        const node = {
           line: t.line,
           done: t.done,
           status: t.status,
@@ -900,13 +1279,20 @@ async function loadPreview(app, link, source, mode = "include", columns = [], pr
           raw: lines[t.line] || "",
           notes: t.notes.slice(),
           noteLines: t.noteLines.slice(),
-          values,
-          children
-        });
+          children: [],
+          parent
+        };
+        node.children = conv(t.children, node);
+        if (mode === "exclude" && !t.text.trim()) {
+          for (const child of node.children)
+            out.push(child);
+          continue;
+        }
+        out.push(node);
       }
       return out;
     };
-    return { link, file, text: doc.text, tasks: conv(items, topInherited) };
+    return { link, file, text: doc.text, tasks: conv(items) };
   } catch (_e) {
     return empty;
   }
@@ -949,18 +1335,72 @@ async function writeTaskLine(app, pv, task, change) {
   clearDocCache(pv.file.path);
   return true;
 }
+async function writeTaskLines(app, pv, edits) {
+  if (!pv.file || !edits.length)
+    return false;
+  const nl = newlineOf(pv.text);
+  const lines = pv.text.split(/\r?\n/);
+  for (const e of edits) {
+    if (lines[e.line] === void 0)
+      return false;
+    lines[e.line] = e.next;
+  }
+  const full = lines.join(nl);
+  try {
+    await app.vault.modify(pv.file, full);
+  } catch (_e) {
+    new import_obsidian.Notice("写回笔记失败：" + pv.file.basename);
+    return false;
+  }
+  pv.text = full;
+  clearDocCache(pv.file.path);
+  return true;
+}
+function statusChar(done) {
+  return done ? "x" : " ";
+}
 async function toggleTask(app, pv, task, done) {
   const re = /^(\s*-\s*\[)([ xX\/\-?>!])(\])/;
-  const changed = await writeTaskLine(app, pv, task, (raw) => {
+  const edits = [];
+  const walk = (t) => {
+    const raw = pv.text.split(/\r?\n/)[t.line];
+    if (raw === void 0)
+      return;
     const m = re.exec(raw);
-    if (!m)
-      return null;
-    return m[1] + (done ? "x" : " ") + m[3] + raw.slice(m[0].length);
+    if (m)
+      edits.push({ line: t.line, next: m[1] + statusChar(done) + m[3] + raw.slice(m[0].length) });
+    t.children.forEach(walk);
+  };
+  walk(task);
+  const chain = [];
+  for (let p = task.parent; p; p = p.parent)
+    chain.unshift(p);
+  const reflect = (t) => {
+    t.done = done;
+    t.status = statusChar(done);
+    t.children.forEach(reflect);
+  };
+  reflect(task);
+  const before = chain.map((p) => p.done);
+  refreshAncestors(chain);
+  chain.forEach((p, i) => {
+    if (p.done === before[i])
+      return;
+    const raw = pv.text.split(/\r?\n/)[p.line];
+    if (raw === void 0)
+      return;
+    const m = re.exec(raw);
+    if (m)
+      edits.push({ line: p.line, next: m[1] + statusChar(p.done) + m[3] + raw.slice(m[0].length) });
+    p.status = statusChar(p.done);
   });
-  if (changed) {
-    task.done = done;
-    task.status = done ? "x" : " ";
-  }
+  if (await writeTaskLines(app, pv, edits))
+    return;
+  reflect(task);
+  chain.forEach((p, i) => {
+    p.done = before[i];
+    p.status = statusChar(before[i]);
+  });
 }
 async function editTask(app, pv, task, body) {
   const re = /^(\s*-\s*\[[ xX\/\-?>!]\]\s*)(.*)$/;
@@ -975,59 +1415,15 @@ async function editTask(app, pv, task, body) {
   if (changed)
     task.text = body.trim();
 }
-async function writeTaskNote(app, pv, task, col, value, from, migrate) {
-  var _a, _b;
-  if (!pv.file)
-    return false;
-  const nl = newlineOf(pv.text);
-  const lines = pv.text.split(/\r?\n/);
-  const trimmed = String(value != null ? value : "").trim();
-  const findKeyLine = (key) => {
-    var _a2;
-    for (let i = 0; i < task.noteLines.length; i += 1) {
-      const ln = task.noteLines[i];
-      const body = String((_a2 = lines[ln]) != null ? _a2 : "").replace(/^\s*>\s?/, "").trim();
-      const m = /^([^：:]{1,24})[：:]/.exec(body);
-      if (m && m[1].trim() === key)
-        return ln;
-    }
-    return -1;
-  };
-  const keyToWrite = migrate && from && from !== col.key ? col.key : from || col.key;
-  let target = findKeyLine(keyToWrite);
-  if (target < 0 && from)
-    target = findKeyLine(from);
-  if (target >= 0) {
-    if (!trimmed) {
-      lines.splice(target, 1);
-    } else {
-      const raw = lines[target];
-      const lead = ((_a = /^(\s*(?:>\s?)?)/.exec(raw)) == null ? void 0 : _a[1]) || "";
-      const rest = raw.slice(lead.length);
-      const km = /^([^：:]{1,24})([：:]\s*)(.*)$/.exec(rest);
-      const tailMatch = /(\s+\^[A-Za-z0-9_-]+)\s*$/.exec(km ? km[3] : rest);
-      const tail = tailMatch ? tailMatch[1] : "";
-      lines[target] = lead + keyToWrite + (km ? km[2] : "：") + trimmed + tail;
-    }
-  } else if (trimmed) {
-    const unit = /\t/.test(lines[task.line] || "") ? "	" : "  ";
-    const baseIndent = ((_b = /^([ \t]*)/.exec(lines[task.line] || "")) == null ? void 0 : _b[1]) || "";
-    const prefix = baseIndent + unit + "> ";
-    const lastNote = task.noteLines.length ? Math.max(...task.noteLines) : task.line;
-    lines.splice(lastNote + 1, 0, prefix + col.key + "：" + trimmed);
-  } else {
-    return false;
+function locateTask(list, line2) {
+  for (let i = 0; i < list.length; i += 1) {
+    if (list[i].line === line2)
+      return { arr: list, idx: i };
+    const deep = locateTask(list[i].children, line2);
+    if (deep)
+      return deep;
   }
-  const full = lines.join(nl);
-  try {
-    await app.vault.modify(pv.file, full);
-  } catch (_e) {
-    new import_obsidian.Notice("写回备注失败：" + pv.file.basename);
-    return false;
-  }
-  pv.text = full;
-  clearDocCache(pv.file.path);
-  return true;
+  return null;
 }
 function pct(done, total) {
   return total > 0 ? Math.max(0, Math.min(100, Math.round(done / total * 100))) : 0;
@@ -1177,9 +1573,10 @@ function flattenTasks(list, prefix, out) {
   }
 }
 var NotePickerModal = class extends import_obsidian.Modal {
-  constructor(app, onPick) {
+  constructor(app, onPick, plain = false) {
     super(app);
     this.onPick = onPick;
+    this.plain = plain;
     this.query = "";
     this.listEl = null;
     this.detailEl = null;
@@ -1227,15 +1624,17 @@ var NotePickerModal = class extends import_obsidian.Modal {
       return;
     this.detailEl.empty();
     this.detailEl.createEl("h3", { text: file.basename });
-    const add = (label, link) => {
+    const add = (label, link, target) => {
       const box = this.detailEl;
       const b = box.createEl("button", { cls: "tlb-picker-item", text: label });
       b.onclick = () => {
-        this.onPick(link);
+        this.onPick(link, target);
         this.close();
       };
     };
-    add("整篇笔记", "[[" + file.basename + "]]");
+    add("整篇笔记", this.plain ? file.basename : "[[" + file.basename + "]]", file);
+    if (this.plain)
+      return;
     let text = "";
     try {
       text = await this.app.vault.cachedRead(file);
@@ -1257,9 +1656,9 @@ var NotePickerModal = class extends import_obsidian.Modal {
         blocks.push(bm[1]);
     }
     for (const h of heads.slice(0, 80))
-      add("# " + h, "[[" + file.basename + "#" + h + "]]");
+      add("# " + h, "[[" + file.basename + "#" + h + "]]", file);
     for (const id of blocks.slice(0, 40))
-      add("^" + id, "[[" + file.basename + "#^" + id + "]]");
+      add("^" + id, "[[" + file.basename + "#^" + id + "]]", file);
   }
   onClose() {
     this.contentEl.empty();
@@ -1395,10 +1794,9 @@ var BoardView = class extends import_obsidian.ItemView {
     super(leaf);
     this.plugin = plugin;
     this.previews = /* @__PURE__ */ new Map();
+    this.stats = /* @__PURE__ */ new Map();
     this.expanded = /* @__PURE__ */ new Set();
     this.pendingEdit = null;
-    this.detail = null;
-    this.detailTimer = null;
   }
   getViewType() {
     return VIEW_TYPE;
@@ -1411,6 +1809,49 @@ var BoardView = class extends import_obsidian.ItemView {
   }
   async onOpen() {
     await this.render();
+  }
+  async previewFor(item) {
+    let pv = this.previews.get(item.id);
+    if (!pv || pv.link !== item.link) {
+      pv = await loadPreview(this.app, item.link, "", getEmptyTaskMode(this.plugin.settings));
+      this.previews.set(item.id, pv);
+    }
+    return pv;
+  }
+  async collectStats() {
+    const taskKeys = /* @__PURE__ */ new Map();
+    const walk = async (list) => {
+      for (const item of list) {
+        await walk(item.children || []);
+        const pv = await this.previewFor(item);
+        const own = /* @__PURE__ */ new Map();
+        const prefix = pv.file ? pv.file.path : "link:" + pv.link;
+        const add = (tasks) => {
+          for (const task of tasks) {
+            const key = prefix + "#" + task.line;
+            if (!own.has(key))
+              own.set(key, task.done);
+            add(task.children);
+          }
+        };
+        add(pv.tasks);
+        for (const child of item.children || []) {
+          const sub = taskKeys.get(child.id);
+          if (!sub)
+            continue;
+          for (const [key, done2] of sub)
+            if (!own.has(key))
+              own.set(key, done2);
+        }
+        taskKeys.set(item.id, own);
+        let done = 0;
+        for (const value of own.values())
+          if (value)
+            done += 1;
+        this.stats.set(item.id, { done, total: own.size });
+      }
+    };
+    await walk(this.plugin.settings.projects);
   }
   async jumpTo(link) {
     const sub = parseLink(link);
@@ -1437,8 +1878,6 @@ var BoardView = class extends import_obsidian.ItemView {
   async render() {
     const el = this.contentEl;
     el.empty();
-    this.detail = null;
-    this.detailTimer = null;
     el.addClass("tlb-view");
     const bar = el.createDiv({ cls: "tlb-toolbar" });
     const add = bar.createEl("button", { cls: "tlb-btn", text: "＋ 添加项目" });
@@ -1465,9 +1904,6 @@ var BoardView = class extends import_obsidian.ItemView {
     };
     const total = countAll(this.plugin.settings);
     bar.createEl("span", { cls: "tlb-count", text: "共 " + total + " 项" });
-    const mode = getColumnDisplayMode(this.plugin.settings);
-    const cols = mode === "inline" ? getVisibleColumns(this.plugin.settings) : [];
-    const colSpan = 4 + cols.length;
     const table = el.createEl("table", { cls: "tlb-table" });
     const thead = table.createEl("thead");
     const hr = thead.createEl("tr");
@@ -1475,43 +1911,9 @@ var BoardView = class extends import_obsidian.ItemView {
     hr.createEl("th", { cls: "tlb-c-name", text: "项目" });
     hr.createEl("th", { cls: "tlb-c-count", text: "完成/总数" });
     hr.createEl("th", { cls: "tlb-c-bar", text: "进度" });
-    for (const col of cols) {
-      const th = hr.createEl("th", { cls: "tlb-c-custom tlb-col-head", text: "" });
-      th.dataset.col = col.id;
-      th.setAttribute("draggable", "true");
-      th.createEl("span", { cls: "tlb-col-label", text: col.label || col.key });
-      const grip = th.createEl("span", { cls: "tlb-grip tlb-col-grip", text: "⠿" });
-      grip.title = "拖动调整列顺序";
-      const dropCol = async (from, to) => {
-        if (from && to && reorderColumns(this.plugin.settings, from, to)) {
-          await this.plugin.save();
-          await this.plugin.refreshViews();
-        }
-      };
-      th.ondragstart = (e) => {
-        if (touchDragActive) {
-          if (typeof e.preventDefault === "function")
-            e.preventDefault();
-          return;
-        }
-        if (e.dataTransfer)
-          e.dataTransfer.setData("text/plain", col.id);
-        th.addClass("tlb-col-dragging");
-      };
-      th.ondragend = () => th.removeClass("tlb-col-dragging");
-      th.ondragover = (e) => {
-        e.preventDefault();
-        th.addClass("tlb-col-drop-target");
-      };
-      th.ondragleave = () => th.removeClass("tlb-col-drop-target");
-      th.ondrop = async (e) => {
-        e.preventDefault();
-        th.removeClass("tlb-col-drop-target");
-        await dropCol(e.dataTransfer ? e.dataTransfer.getData("text/plain") : "", col.id);
-      };
-      attachTouchDrag(grip, th, ".tlb-col-head", "tlb-col-drop-target", () => col.id, (el2) => el2.dataset.col || "", dropCol);
-    }
     const tbody = table.createEl("tbody");
+    await this.collectStats();
+    await this.drawPinned(tbody);
     const draw = async (list, depth, prefix) => {
       for (let i = 0; i < list.length; i += 1) {
         const item = list[i];
@@ -1527,10 +1929,7 @@ var BoardView = class extends import_obsidian.ItemView {
         const rowGrip = numBox.createEl("span", { cls: "tlb-grip tlb-row-grip", text: "⠿" });
         rowGrip.title = "拖动调整同级项目顺序";
         if (item.children.length) {
-          const tg = numBox.createEl("button", {
-            cls: "tlb-toggle",
-            text: item.collapsed ? "▸" : "▾"
-          });
+          const tg = numBox.createEl("button", { cls: "tlb-toggle", text: item.collapsed ? "▸" : "▾" });
           tg.onclick = async (e) => {
             e.stopPropagation();
             toggleCollapsed(this.plugin.settings, item.id);
@@ -1540,12 +1939,9 @@ var BoardView = class extends import_obsidian.ItemView {
         } else {
           numBox.createEl("span", { cls: "tlb-toggle-ph" });
         }
-        numBox.createEl("span", { cls: "tlb-num", text: num });
+        numBox.createEl("span", { cls: "tlb-num", text: compactNumber(num) });
         const nameTd = row.createEl("td", { cls: "tlb-c-name" });
-        const linkEl = nameTd.createEl("a", {
-          cls: "internal-link tlb-name",
-          text: displayName(item)
-        });
+        const linkEl = nameTd.createEl("a", { cls: "internal-link tlb-name", text: displayName(item) });
         linkEl.title = item.link || "手工行";
         const parentId = findParentId(this.plugin.settings, item.id);
         linkEl.onclick = async (e) => {
@@ -1567,12 +1963,12 @@ var BoardView = class extends import_obsidian.ItemView {
           e.stopPropagation();
           this.editProject(item.id, parentId);
         };
-        const del = ops.createEl("button", { cls: "tlb-op tlb-op-danger", text: "×", title: "删除" });
+        const del = ops.createEl("button", { cls: "tlb-op tlb-op-danger", text: "×", title: "删除（移入已删除项目）" });
         del.onclick = async (e) => {
           e.stopPropagation();
-          if (!window.confirm("删除「" + displayName(item) + "」及其所有子项目？"))
+          if (!window.confirm("删除「" + displayName(item) + "」及其所有子项目？项目会进入「已删除项目」备份。"))
             return;
-          removeProject(this.plugin.settings, item.id);
+          trashProject(this.plugin.settings, item.id, Date.now());
           await this.plugin.save();
           await this.render();
         };
@@ -1580,21 +1976,14 @@ var BoardView = class extends import_obsidian.ItemView {
           e.preventDefault();
           e.stopPropagation();
           const menu = new import_obsidian.Menu(this.app);
-          menu.addItem((mi) => mi.setTitle("更新备注名到本级及子级").setIcon("pencil").onClick(() => void this.renameNoteKeyProject(item)));
+          menu.addItem((mi) => mi.setTitle("存档该项目").setIcon("archive").onClick(() => void this.archiveProject(item.id)));
           menu.showAtMouseEvent(e);
         };
-        let pv = this.previews.get(item.id);
-        if (!pv || pv.link !== item.link) {
-          pv = await loadPreview(this.app, item.link, "", getEmptyTaskMode(this.plugin.settings), getColumns(this.plugin.settings), item.notes || {});
-          this.previews.set(item.id, pv);
-        }
-        const stat = countPreview(pv);
+        const pv = await this.previewFor(item);
+        const stat = this.stats.get(item.id) || countPreview(pv);
         const value = pct(stat.done, stat.total);
         const isOpen = this.expanded.has(item.id);
-        const countTd = row.createEl("td", {
-          cls: "tlb-c-count tlb-clickable",
-          text: stat.done + "/" + stat.total
-        });
+        const countTd = row.createEl("td", { cls: "tlb-c-count tlb-clickable", text: stat.done + "/" + stat.total });
         countTd.title = "点击展开任务";
         countTd.onclick = (e) => {
           e.stopPropagation();
@@ -1611,25 +2000,6 @@ var BoardView = class extends import_obsidian.ItemView {
         track.createDiv({ cls: "tlb-seg tlb-done" }).style.width = value + "%";
         track.createDiv({ cls: "tlb-seg tlb-todo" }).style.width = 100 - value + "%";
         barTd.createEl("span", { cls: "tlb-pct", text: value + "%" });
-        const projectOwn = parseColumnNotes(Object.keys(item.notes || {}).filter((k) => !!item.notes[k]).map((k) => k + "：" + item.notes[k]), getColumns(this.plugin.settings));
-        for (const col of cols) {
-          const cell = row.createEl("td", { cls: "tlb-c-custom tlb-cell-value" });
-          const cv = projectOwn[col.id];
-          const shown = cv ? cv.value : "";
-          const span = cell.createEl("span", {
-            cls: "tlb-val" + (shown ? "" : " tlb-val-empty") + (cv && cv.pending ? " tlb-val-pending" : ""),
-            text: shown || "—"
-          });
-          if (cv && cv.pending)
-            span.title = "旧列名「" + cv.sourceKey + "」，编辑后自动同步为「" + col.key + "」";
-          span.onclick = (e) => {
-            e.stopPropagation();
-            this.beginProjectNoteEdit(span, item, col, cv);
-          };
-        }
-        if (mode === "hover") {
-          this.attachHover(row, () => this.buildDetail("项目：" + displayName(item), projectOwn, (col, cv) => (value2) => this.commitProjectNote(item, col, cv, value2)));
-        }
         const dropProject = async (from, to) => {
           if (from && from !== to && reorder(this.plugin.settings, from, to)) {
             await this.plugin.save();
@@ -1655,10 +2025,9 @@ var BoardView = class extends import_obsidian.ItemView {
         row.ondrop = async (e) => {
           e.preventDefault();
           row.removeClass("tlb-drop-target");
-          const from = e.dataTransfer ? e.dataTransfer.getData("text/plain") : "";
-          await dropProject(from, item.id);
+          await dropProject(e.dataTransfer ? e.dataTransfer.getData("text/plain") : "", item.id);
         };
-        attachTouchDrag(rowGrip, row, "tr.tlb-row", "tlb-drop-target", () => item.id, (el2) => el2.dataset.id || "", dropProject);
+        attachTouchDrag(rowGrip, row, "tr.tlb-row", "tlb-drop-target", () => item.id, (node) => node.dataset.id || "", dropProject);
         if (isOpen)
           this.drawPreview(tbody, item.id, pv);
         if (!item.collapsed && item.children.length)
@@ -1673,6 +2042,111 @@ var BoardView = class extends import_obsidian.ItemView {
       });
     }
     this.pendingEdit = null;
+  }
+  async drawPinned(tbody) {
+    const refs = getPinned(this.plugin.settings);
+    if (!refs.length)
+      return;
+    const entries = [];
+    for (const ref of refs) {
+      let pv = this.previews.get(ref.projectId);
+      if (!pv) {
+        const owner = findItem(this.plugin.settings, ref.projectId);
+        if (!owner)
+          continue;
+        pv = await loadPreview(this.app, owner.link, "", getEmptyTaskMode(this.plugin.settings));
+        this.previews.set(ref.projectId, pv);
+      }
+      const hit = locateTask(pv.tasks, ref.line);
+      if (hit)
+        entries.push({ ref, pv, task: hit.arr[hit.idx] });
+    }
+    let done = 0;
+    for (const e of entries)
+      if (e.task.done)
+        done += 1;
+    const row = tbody.createEl("tr", { cls: "tlb-row tlb-pinned-row" });
+    row.dataset.id = "__pinned__";
+    const numTd = row.createEl("td", { cls: "tlb-c-num" });
+    const box = numTd.createDiv({ cls: "tlb-num-box" });
+    box.createEl("span", { cls: "tlb-toggle-ph" });
+    box.createEl("span", { cls: "tlb-num", text: "★" });
+    const nameTd = row.createEl("td", { cls: "tlb-c-name" });
+    nameTd.createEl("span", { cls: "tlb-name", text: "置顶汇总" });
+    nameTd.createEl("span", { cls: "tlb-hint", text: "（Ctrl+点击任务跳回原项目）" });
+    const stat = done + "/" + entries.length;
+    const value = pct(done, entries.length);
+    const countTd = row.createEl("td", { cls: "tlb-c-count tlb-clickable", text: stat });
+    countTd.onclick = () => this.toggleExpand("__pinned__");
+    const barTd = row.createEl("td", { cls: "tlb-c-bar tlb-clickable" });
+    barTd.onclick = () => this.toggleExpand("__pinned__");
+    const track = barTd.createDiv({ cls: "tlb-capsule" }).createDiv({ cls: "tlb-track" });
+    track.createDiv({ cls: "tlb-seg tlb-done" }).style.width = value + "%";
+    track.createDiv({ cls: "tlb-seg tlb-todo" }).style.width = 100 - value + "%";
+    barTd.createEl("span", { cls: "tlb-pct", text: value + "%" });
+    if (!this.expanded.has("__pinned__"))
+      return;
+    const paneRow = tbody.createEl("tr", { cls: "tlb-preview-row" });
+    const cell = paneRow.createEl("td", { cls: "tlb-preview-cell" });
+    cell.setAttribute("colspan", "4");
+    const listEl = cell.createDiv({ cls: "tlb-task-list" });
+    if (!entries.length) {
+      listEl.createDiv({ cls: "tlb-hint", text: "置顶项已失效（原任务或项目已删除）。" });
+      return;
+    }
+    for (const e of entries) {
+      const line2 = listEl.createDiv({ cls: "tlb-task-row tlb-pinned-task" });
+      line2.dataset.line = String(e.task.line);
+      const cb = line2.createEl("input", { type: "checkbox" });
+      cb.checked = e.task.done;
+      cb.onclick = async (ev) => {
+        ev.stopPropagation();
+        await toggleTask(this.app, e.pv, e.task, cb.checked);
+        await this.render();
+      };
+      line2.createEl("span", { cls: "tlb-task-text", text: e.task.text || "（空清单项）" });
+      const owner = findItem(this.plugin.settings, e.ref.projectId);
+      line2.createEl("span", { cls: "tlb-hint", text: "← " + (owner ? displayName(owner) : "原项目") });
+      const jump = line2.createEl("button", { cls: "tlb-task-op", text: "↗", title: "跳回原项目并定位该任务（或 Ctrl+点击本行）" });
+      jump.onclick = (ev) => {
+        ev.stopPropagation();
+        void this.jumpToPinned(e.ref);
+      };
+      line2.onclick = (ev) => {
+        if (ev.ctrlKey || ev.metaKey) {
+          ev.preventDefault();
+          void this.jumpToPinned(e.ref);
+        }
+      };
+    }
+  }
+  async jumpToPinned(ref) {
+    const owner = findItem(this.plugin.settings, ref.projectId);
+    if (!owner) {
+      new import_obsidian.Notice("原项目已被删除");
+      return;
+    }
+    this.expanded.add(ref.projectId);
+    await this.render();
+    const rows2 = Array.from(this.contentEl.querySelectorAll("tr.tlb-preview-row .tlb-task-row"));
+    const target = rows2.find((r) => {
+      const pv = this.previews.get(ref.projectId);
+      if (!pv)
+        return false;
+      return r.dataset.line === String(ref.line);
+    });
+    if (target) {
+      target.addClass("tlb-task-flash");
+      if (typeof target.scrollIntoView === "function")
+        target.scrollIntoView({ block: "center" });
+      const doc = target.ownerDocument;
+      const win = doc.defaultView;
+      if (win && typeof win.setTimeout === "function") {
+        win.setTimeout(() => target.removeClass("tlb-task-flash"), 1800);
+      }
+    } else {
+      new import_obsidian.Notice("已展开原项目；该任务行可能已被移动或删除");
+    }
   }
   clearPreviews() {
     this.previews.clear();
@@ -1695,212 +2169,6 @@ var BoardView = class extends import_obsidian.ItemView {
     } catch (_e) {
       await leaf.openFile(pv.file);
     }
-  }
-  beginProjectNoteEdit(span, item, col, cv) {
-    const input = this.contentEl.ownerDocument.createElement("input");
-    input.type = "text";
-    input.className = "tlb-task-input";
-    input.value = cv ? cv.value : "";
-    input.placeholder = col.key + "：…";
-    span.replaceWith(input);
-    input.focus();
-    const commit = async (save) => {
-      if (save)
-        await this.commitProjectNote(item, col, cv, input.value);
-      await this.render();
-    };
-    input.onkeydown = (ev) => {
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        void commit(true);
-      } else if (ev.key === "Escape") {
-        ev.preventDefault();
-        void commit(false);
-      }
-    };
-    input.onblur = () => {
-      if (input.isConnected)
-        void commit(true);
-    };
-  }
-  async commitProjectNote(item, col, cv, value) {
-    const keyToWrite = cv && cv.pending ? cv.sourceKey : col.key;
-    setProjectNote(this.plugin.settings, item.id, keyToWrite, value);
-    if (cv && cv.pending && keyToWrite !== col.key && String(value).trim()) {
-      renameProjectNoteKey(this.plugin.settings, item.id, keyToWrite, col.key);
-    }
-    await this.plugin.save();
-    this.previews.clear();
-  }
-  beginTaskNoteEdit(span, pv, task, col, cv) {
-    const input = this.contentEl.ownerDocument.createElement("input");
-    input.type = "text";
-    input.className = "tlb-task-input";
-    input.value = cv ? cv.value : "";
-    input.placeholder = col.key + "：…";
-    span.replaceWith(input);
-    input.focus();
-    const commit = async (save) => {
-      if (save && pv.file) {
-        await writeTaskNote(this.app, pv, task, col, input.value, cv ? cv.sourceKey : "", true);
-      }
-      await this.render();
-    };
-    input.onkeydown = (ev) => {
-      if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
-        ev.preventDefault();
-        void this.jumpToTask(pv, task);
-      } else if (ev.key === "Enter") {
-        ev.preventDefault();
-        void commit(true);
-      } else if (ev.key === "Escape") {
-        ev.preventDefault();
-        void commit(false);
-      }
-    };
-    input.onblur = () => {
-      if (input.isConnected)
-        void commit(true);
-    };
-  }
-  attachHover(row, build) {
-    const show = (e) => {
-      if (e.ctrlKey || e.metaKey) {
-        if (this.detailTimer !== null)
-          window.clearTimeout(this.detailTimer);
-        this.showDetail(build(), e.clientX, e.clientY);
-      }
-    };
-    row.addEventListener("mouseover", show);
-    row.addEventListener("mousemove", (e) => {
-      if ((e.ctrlKey || e.metaKey) && this.detail) {
-        this.placeDetail(e.clientX, e.clientY);
-      }
-    });
-    row.addEventListener("mouseout", () => this.scheduleDetailHide());
-    let timer = null;
-    let startX = 0;
-    let startY = 0;
-    row.addEventListener("touchstart", (e) => {
-      if (!e.touches.length)
-        return;
-      startX = e.touches[0].clientX;
-      startY = e.touches[0].clientY;
-      timer = window.setTimeout(() => {
-        timer = null;
-        this.showDetail(build(), startX, startY);
-      }, 550);
-    }, { passive: true });
-    row.addEventListener("touchmove", (e) => {
-      if (timer !== null && e.touches.length) {
-        const dx = e.touches[0].clientX - startX;
-        const dy = e.touches[0].clientY - startY;
-        if (Math.sqrt(dx * dx + dy * dy) > 10) {
-          window.clearTimeout(timer);
-          timer = null;
-        }
-      }
-    }, { passive: true });
-    const cancel = () => {
-      if (timer !== null) {
-        window.clearTimeout(timer);
-        timer = null;
-      }
-    };
-    row.addEventListener("touchend", cancel);
-    row.addEventListener("touchcancel", cancel);
-  }
-  buildDetail(title, values, commit) {
-    const doc = this.contentEl.ownerDocument;
-    const box = doc.createElement("div");
-    box.className = "tlb-detail";
-    box.createEl("div", { cls: "tlb-detail-title", text: title });
-    const cols = getVisibleColumns(this.plugin.settings);
-    if (!cols.length) {
-      box.createEl("div", { cls: "tlb-hint", text: "尚未定义自定义列。请在插件设置里添加。" });
-      return box;
-    }
-    for (const col of cols) {
-      const row = box.createDiv({ cls: "tlb-detail-row" });
-      row.createEl("span", { cls: "tlb-detail-key", text: (col.label || col.key) + "：" });
-      const cv = values[col.id];
-      const shown = cv ? cv.value : "";
-      const val = row.createEl("span", {
-        cls: "tlb-detail-val" + (shown ? "" : " tlb-val-empty") + (cv && cv.pending ? " tlb-val-pending" : ""),
-        text: shown || "—"
-      });
-      if (cv && cv.pending)
-        val.title = "旧列名「" + cv.sourceKey + "」，编辑后自动同步";
-      val.onclick = (e) => {
-        e.stopPropagation();
-        const input = doc.createElement("input");
-        input.type = "text";
-        input.className = "tlb-task-input";
-        input.value = cv ? cv.value : "";
-        input.placeholder = col.key + "：…";
-        val.replaceWith(input);
-        input.focus();
-        const done = async (save) => {
-          if (save)
-            await commit(col, cv)(input.value);
-          this.hideDetail();
-          await this.render();
-        };
-        input.onkeydown = (ev) => {
-          if (ev.key === "Enter") {
-            ev.preventDefault();
-            void done(true);
-          } else if (ev.key === "Escape") {
-            ev.preventDefault();
-            void done(false);
-          }
-        };
-        input.onblur = () => {
-          if (input.isConnected)
-            void done(true);
-        };
-      };
-    }
-    return box;
-  }
-  showDetail(box, x, y) {
-    this.hideDetail();
-    box.addClass("tlb-detail");
-    this.contentEl.appendChild(box);
-    this.detail = box;
-    this.placeDetail(x, y);
-  }
-  placeDetail(x, y) {
-    if (!this.detail)
-      return;
-    const pad = 14;
-    const w = this.detail.offsetWidth || 240;
-    const h = this.detail.offsetHeight || 120;
-    let left = x + pad;
-    let top = y + pad;
-    const vw = this.contentEl.clientWidth || window.innerWidth;
-    const vh = this.contentEl.clientHeight || window.innerHeight;
-    if (left + w > vw - 8)
-      left = Math.max(8, x - w - pad);
-    if (top + h > vh - 8)
-      top = Math.max(8, y - h - pad);
-    this.detail.style.left = left + "px";
-    this.detail.style.top = top + "px";
-  }
-  hideDetail() {
-    if (this.detailTimer !== null) {
-      window.clearTimeout(this.detailTimer);
-      this.detailTimer = null;
-    }
-    if (this.detail) {
-      this.detail.remove();
-      this.detail = null;
-    }
-  }
-  scheduleDetailHide() {
-    if (this.detailTimer !== null)
-      window.clearTimeout(this.detailTimer);
-    this.detailTimer = window.setTimeout(() => this.hideDetail(), 400);
   }
   beginEdit(text, pv, t) {
     const input = this.contentEl.ownerDocument.createElement("input");
@@ -1978,7 +2246,7 @@ var BoardView = class extends import_obsidian.ItemView {
   drawPreview(tbody, id, pv) {
     const paneRow = tbody.createEl("tr", { cls: "tlb-preview-row" });
     const cell = paneRow.createEl("td", { cls: "tlb-preview-cell" });
-    cell.setAttribute("colspan", String(4 + getVisibleColumns(this.plugin.settings).length));
+    cell.setAttribute("colspan", "4");
     const box = cell.createDiv({ cls: "tlb-preview" });
     const head = box.createDiv({ cls: "tlb-preview-head" });
     const st = countPreview(pv);
@@ -2017,7 +2285,6 @@ var BoardView = class extends import_obsidian.ItemView {
             raw,
             notes: [],
             noteLines: [],
-            values: {},
             children: []
           },
           no: String(flat.length + 1)
@@ -2045,11 +2312,11 @@ var BoardView = class extends import_obsidian.ItemView {
       const autoEdit = !!(pe && pe.id === id && t.line === pe.line);
       if (autoEdit)
         this.pendingEdit = null;
-      const line = list.createDiv({ cls: "tlb-task-row" });
-      line.dataset.line = String(t.line);
-      const grip = line.createEl("span", { cls: "tlb-grip tlb-task-grip", text: "⠿" });
+      const line2 = list.createDiv({ cls: "tlb-task-row" });
+      line2.dataset.line = String(t.line);
+      const grip = line2.createEl("span", { cls: "tlb-grip tlb-task-grip", text: "⠿" });
       grip.setAttribute("title", "拖动调整执行顺序（只改本看板，不动原笔记）");
-      line.setAttribute("draggable", "true");
+      line2.setAttribute("draggable", "true");
       const dropTask = async (fromStr, toStr) => {
         const from = Number(fromStr);
         const target = Number(toStr);
@@ -2059,12 +2326,21 @@ var BoardView = class extends import_obsidian.ItemView {
         const to = flat.findIndex((f) => f.task.line === target);
         if (idx < 0 || to < 0)
           return;
+        const parentOf = (no2) => {
+          const bits = no2.split(".");
+          bits.pop();
+          return bits.join(".");
+        };
+        if (parentOf(flat[idx].no) !== parentOf(flat[to].no)) {
+          new import_obsidian.Notice("任务只能在同级之间调整顺序，不能跨级移动。");
+          return;
+        }
         const [moved] = flat.splice(idx, 1);
         flat.splice(to, 0, moved);
         await persistOrder();
         await this.render();
       };
-      line.ondragstart = (e) => {
+      line2.ondragstart = (e) => {
         if (touchDragActive) {
           if (typeof e.preventDefault === "function")
             e.preventDefault();
@@ -2072,22 +2348,22 @@ var BoardView = class extends import_obsidian.ItemView {
         }
         if (e.dataTransfer)
           e.dataTransfer.setData("text/plain", String(t.line));
-        line.addClass("tlb-task-dragging");
+        line2.addClass("tlb-task-dragging");
       };
-      line.ondragend = () => line.removeClass("tlb-task-dragging");
-      line.ondragover = (e) => {
+      line2.ondragend = () => line2.removeClass("tlb-task-dragging");
+      line2.ondragover = (e) => {
         e.preventDefault();
-        line.addClass("tlb-task-drop-target");
+        line2.addClass("tlb-task-drop-target");
       };
-      line.ondragleave = () => line.removeClass("tlb-task-drop-target");
-      line.ondrop = async (e) => {
+      line2.ondragleave = () => line2.removeClass("tlb-task-drop-target");
+      line2.ondrop = async (e) => {
         e.preventDefault();
-        line.removeClass("tlb-task-drop-target");
+        line2.removeClass("tlb-task-drop-target");
         await dropTask(e.dataTransfer ? e.dataTransfer.getData("text/plain") : "", String(t.line));
       };
-      attachTouchDrag(grip, line, ".tlb-task-row", "tlb-task-drop-target", () => String(t.line), (el) => el.dataset.line || "", dropTask);
-      line.createEl("span", { cls: "tlb-task-num", text: no });
-      const cb = line.createEl("input", { type: "checkbox" });
+      attachTouchDrag(grip, line2, ".tlb-task-row", "tlb-task-drop-target", () => String(t.line), (el) => el.dataset.line || "", dropTask);
+      line2.createEl("span", { cls: "tlb-task-num", text: compactNumber(no) });
+      const cb = line2.createEl("input", { type: "checkbox" });
       cb.checked = t.done;
       cb.onclick = async (e) => {
         e.stopPropagation();
@@ -2095,7 +2371,7 @@ var BoardView = class extends import_obsidian.ItemView {
         await this.render();
       };
       const isEmpty = !t.text.trim();
-      const text = line.createEl("span", { cls: "tlb-task-text" + (isEmpty ? " tlb-task-empty" : "") });
+      const text = line2.createEl("span", { cls: "tlb-task-text" + (isEmpty ? " tlb-task-empty" : "") });
       renderRichText(text, t.text);
       if (isEmpty) {
         text.createSpan({ cls: "tlb-task-empty-ph", text: "（空清单项，点击填写）" });
@@ -2107,215 +2383,86 @@ var BoardView = class extends import_obsidian.ItemView {
       };
       if (autoEdit)
         this.beginEdit(text, pv, t);
-      line.oncontextmenu = (e) => {
+      line2.oncontextmenu = (e) => {
         e.preventDefault();
         e.stopPropagation();
         const menu = new import_obsidian.Menu(this.app);
         menu.addItem((item) => item.setTitle("插入任务（同级）").setIcon("plus").onClick(() => void this.insertTask(pv, t, false, id)));
         menu.addItem((item) => item.setTitle("插入子任务（下一级）").setIcon("indent").onClick(() => void this.insertTask(pv, t, true, id)));
-        menu.addItem((item) => item.setTitle("更新备注名到本级及子级").setIcon("pencil").onClick(() => void this.renameNoteKeyTask(pv, t)));
+        const pinned = isPinned(this.plugin.settings, id, t.line);
+        menu.addItem((item) => item.setTitle(pinned ? "取消置顶（移出汇总）" : "置顶到汇总").setIcon(pinned ? "x" : "pin").onClick(() => {
+          if (pinned)
+            unpinTask(this.plugin.settings, id, t.line);
+          else
+            pinTask(this.plugin.settings, id, t.line, t.text);
+          void this.plugin.save().then(() => this.render());
+        }));
         menu.showAtMouseEvent(e);
       };
-      const inlineCols = getColumnDisplayMode(this.plugin.settings) === "inline" ? getVisibleColumns(this.plugin.settings) : [];
-      for (const col of inlineCols) {
-        const cv = t.values[col.id];
-        const shown = cv ? cv.value : "";
-        const cspan = line.createEl("span", {
-          cls: "tlb-task-val" + (shown ? "" : " tlb-val-empty") + (cv && cv.pending ? " tlb-val-pending" : ""),
-          text: shown || "—"
-        });
-        if (cv && cv.pending)
-          cspan.title = "旧列名「" + cv.sourceKey + "」，编辑后自动同步为「" + col.key + "」";
-        cspan.onclick = (e) => {
-          e.stopPropagation();
-          this.beginTaskNoteEdit(cspan, pv, t, col, cv);
-        };
-      }
-      if (getColumnDisplayMode(this.plugin.settings) === "hover") {
-        this.attachHover(line, () => this.buildDetail("任务：" + (t.text || "（空）"), t.values, (col, cv) => (value) => this.commitTaskNoteFromDetail(pv, t, col, cv, value)));
-      }
-      const jump = line.createEl("button", { cls: "tlb-task-op tlb-task-jump", text: "↗", title: "跳到源笔记该任务行" });
+      const jump = line2.createEl("button", { cls: "tlb-task-op tlb-task-jump", text: "↗", title: "跳到源笔记该任务行" });
       jump.onclick = (e) => {
         e.stopPropagation();
         void this.jumpToTask(pv, t);
       };
     }
   }
-  async commitTaskNoteFromDetail(pv, task, col, cv, value) {
-    if (!pv.file)
+  async archiveProject(id) {
+    if (!archiveProject(this.plugin.settings, id))
       return;
-    await writeTaskNote(this.app, pv, task, col, value, cv ? cv.sourceKey : "", true);
-  }
-  async renameNoteKeyTask(pv, task) {
-    if (!pv.file) {
-      new import_obsidian.Notice("该任务没有关联笔记，无法更新备注名");
-      return;
-    }
-    const cols = getColumns(this.plugin.settings);
-    if (!cols.length) {
-      new import_obsidian.Notice("请先在插件设置里添加自定义列");
-      return;
-    }
-    const from = window.prompt("要更新的旧备注名（精确匹配，如：负责人）：", cols[0] ? cols[0].key : "");
-    if (!from || !from.trim())
-      return;
-    const to = window.prompt("更新为新的备注名：", from.trim());
-    if (!to || !to.trim() || to.trim() === from.trim())
-      return;
-    const lines = pv.text.split(/\r?\n/);
-    const changed = [];
-    const edits = [];
-    const ownLine = task.line;
-    const indentOf2 = (s) => {
-      var _a;
-      return (((_a = /^([ \t]*)/.exec(s)) == null ? void 0 : _a[1]) || "").replace(/\t/g, "  ").length;
-    };
-    const baseIndent = indentOf2(lines[ownLine] || "");
-    const affectedLines = /* @__PURE__ */ new Set([ownLine]);
-    for (let i = ownLine + 1; i < lines.length; i += 1) {
-      const l = lines[i];
-      if (!l.trim())
-        continue;
-      if (indentOf2(l) > baseIndent)
-        affectedLines.add(i);
-      else
-        break;
-    }
-    for (const ln of affectedLines) {
-      const raw = lines[ln];
-      const next = renameKeyInNotes([raw], from.trim(), to.trim())[0];
-      if (next !== raw) {
-        edits.push({ line: ln, next });
-        changed.push("第 " + (ln + 1) + " 行：" + from.trim() + " → " + to.trim());
-      }
-    }
-    if (!edits.length) {
-      new import_obsidian.Notice("本级及子级中没有找到备注名「" + from.trim() + "」");
-      return;
-    }
-    if (!window.confirm("将把「" + from.trim() + "」改为「" + to.trim() + "」，影响 " + edits.length + " 行：\n" + changed.slice(0, 12).join("\n") + (changed.length > 12 ? "\n…" : "") + "\n\n确认写回源笔记？"))
-      return;
-    const full = lines.slice();
-    for (const e of edits)
-      full[e.line] = e.next;
-    try {
-      await this.app.vault.modify(pv.file, full.join(newlineOf(pv.text)));
-    } catch (_err) {
-      new import_obsidian.Notice("写回笔记失败：" + pv.file.basename);
-      return;
-    }
-    for (const col of cols) {
-      if (col.key === from.trim() || (col.previousKeys || []).includes(from.trim())) {
-        renameColumn(this.plugin.settings, col.id, to.trim());
-      }
-    }
+    this.previews.delete(id);
     await this.plugin.save();
-    this.previews.clear();
-    clearDocCache(pv.file.path);
-    await this.plugin.refreshViews();
-    new import_obsidian.Notice("已更新 " + edits.length + " 行备注名");
-  }
-  async renameNoteKeyProject(item) {
-    const cols = getColumns(this.plugin.settings);
-    if (!cols.length) {
-      new import_obsidian.Notice("请先在插件设置里添加自定义列");
-      return;
-    }
-    const from = window.prompt("要更新的旧备注名（精确匹配）：", cols[0] ? cols[0].key : "");
-    if (!from || !from.trim())
-      return;
-    const to = window.prompt("更新为新的备注名：", from.trim());
-    if (!to || !to.trim() || to.trim() === from.trim())
-      return;
-    const oldKey = from.trim();
-    const newKey = to.trim();
-    const projects = [];
-    const walk = (list) => {
-      for (const p of list) {
-        if (p.id === item.id || containsProject(item.children, p.id))
-          projects.push(p);
-      }
-    };
-    walk(this.plugin.settings.projects);
-    const fileEdits = /* @__PURE__ */ new Map();
-    let projectCount = 0;
-    const previews = [];
-    for (const p of projects) {
-      if (p.notes && Object.prototype.hasOwnProperty.call(p.notes, oldKey)) {
-        projectCount += 1;
-        previews.push("项目「" + displayName(p) + "」：" + oldKey + " → " + newKey);
-      }
-      if (!p.link)
-        continue;
-      const sub = parseLink(p.link);
-      if (!sub || !sub.path)
-        continue;
-      const file = fileFor(this.app, sub.path, "");
-      if (!file || fileEdits.has(file.path))
-        continue;
-      try {
-        const doc = await docFor(this.app, file);
-        const lines = doc.text.split(/\r?\n/);
-        let count = 0;
-        const localPreview = [];
-        for (let i = 0; i < lines.length; i += 1) {
-          if (!/^\s*>/.test(lines[i]))
-            continue;
-          const next = renameKeyInNotes([lines[i]], oldKey, newKey)[0];
-          if (next !== lines[i]) {
-            lines[i] = next;
-            count += 1;
-            if (localPreview.length < 3)
-              localPreview.push(file.basename + " 第 " + (i + 1) + " 行");
-          }
-        }
-        if (count) {
-          fileEdits.set(file.path, { file, full: lines.join(newlineOf(doc.text)), count, preview: localPreview });
-          previews.push(...localPreview);
-        }
-      } catch (_e) {
-      }
-    }
-    const total = projectCount + Array.from(fileEdits.values()).reduce((n, e) => n + e.count, 0);
-    if (!total) {
-      new import_obsidian.Notice("该项目及其子级中没有找到备注名「" + oldKey + "」");
-      return;
-    }
-    if (!window.confirm("将把「" + oldKey + "」改为「" + newKey + "」，影响 " + total + " 处：\n" + previews.slice(0, 15).join("\n") + (previews.length > 15 ? "\n…" : "") + "\n\n确认写回？"))
-      return;
-    for (const p of projects)
-      renameProjectNoteKey(this.plugin.settings, p.id, oldKey, newKey);
-    for (const e of fileEdits.values()) {
-      try {
-        await this.app.vault.modify(e.file, e.full);
-      } catch (_err) {
-        new import_obsidian.Notice("写回失败：" + e.file.basename);
-      }
-      clearDocCache(e.file.path);
-    }
-    for (const col of cols) {
-      if (col.key === oldKey || (col.previousKeys || []).includes(oldKey)) {
-        renameColumn(this.plugin.settings, col.id, newKey);
-      }
-    }
-    await this.plugin.save();
-    this.previews.clear();
-    await this.plugin.refreshViews();
-    new import_obsidian.Notice("已更新 " + total + " 处备注名（" + fileEdits.size + " 个笔记）");
+    await this.render();
+    new import_obsidian.Notice("项目已存档，可在设置页恢复。");
   }
   editProject(id, parentId) {
     const hit = id ? findItem(this.plugin.settings, id) : null;
-    new ProjectModal(this.app, id ? "编辑项目" : parentId ? "添加子项目" : "添加项目", hit ? { name: hit.name, link: hit.link } : { name: "", link: "" }, async (data) => {
-      if (id)
-        updateProject(this.plugin.settings, id, data);
-      else
-        addProject(this.plugin.settings, data, parentId);
-      this.previews.clear();
-      await this.plugin.save();
-      await this.render();
-    }).open();
+    new ProjectModal(this.app, id ? "编辑项目" : parentId ? "添加子项目" : "添加项目", hit ? { name: hit.name, link: hit.link } : { name: "", link: "" }, (data) => void applyProjectLinks(this.plugin, this.app, id, parentId, data).then(() => this.render())).open();
   }
 };
+async function expandHeadingsFor(app, settings, item) {
+  if (!getExpandHeadings(settings))
+    return;
+  const sub = parseLink(item.link);
+  if (!sub || !sub.path || sub.heading || sub.block)
+    return;
+  const file = fileFor(app, sub.path, "");
+  if (!file)
+    return;
+  let text = "";
+  try {
+    text = await app.vault.cachedRead(file);
+  } catch (_e) {
+    return;
+  }
+  const tree = pruneEmptyHeadings(text, headingTree(text, file.basename));
+  const build = (nodes) => nodes.map((n) => {
+    const child = newProject(n.title, n.link, true);
+    child.children = build(n.children);
+    return child;
+  });
+  setAutoChildren(item, build(tree));
+}
+async function applyProjectLinks(plugin, app, id, parentId, data) {
+  const settings = plugin.settings;
+  if (id)
+    updateProject(settings, id, data);
+  const item = id ? findItem(settings, id) : addProject(settings, data, parentId);
+  if (!item)
+    return;
+  const links = parseLinks(data.link);
+  if (links.length > 1) {
+    item.link = "";
+    item.children = item.children.filter((c) => !c.auto);
+    for (const link of links) {
+      const child = newProject("", link, true);
+      item.children.push(child);
+      await expandHeadingsFor(app, settings, child);
+    }
+  } else {
+    await expandHeadingsFor(app, settings, item);
+  }
+  await plugin.save();
+}
 function findItem(settings, id) {
   const walk = (list) => {
     for (const it of list) {
@@ -2328,13 +2475,6 @@ function findItem(settings, id) {
     return null;
   };
   return walk(settings.projects);
-}
-function containsProject(list, id) {
-  for (const p of list) {
-    if (p.id === id || containsProject(p.children, id))
-      return true;
-  }
-  return false;
 }
 function findParentId(settings, id) {
   const walk = (list, parent) => {
@@ -2382,101 +2522,33 @@ var TaskListSettingTab = class extends import_obsidian.PluginSettingTab {
       });
       return t;
     });
-    new import_obsidian.Setting(containerEl).setName("自定义列展示方式").setDesc("悬浮：Ctrl+鼠标左键（手机长按）任务/项目弹出详情栏；直接加列：在主看板表格里增加列。").addDropdown((d) => {
-      d.addOption("inline", "直接加列（主看板多列）");
-      d.addOption("hover", "悬浮详情栏（Ctrl+悬浮 / 手机长按）");
-      d.setValue(getColumnDisplayMode(this.plugin.settings));
-      d.onChange(async (v) => {
-        this.plugin.settings.columnDisplayMode = v;
+    new import_obsidian.Setting(containerEl).setName("标题拆分为嵌套子项").setDesc("开启后：关联整篇笔记的项目/子项，会按笔记里的 Markdown 标题层级自动生成子项（# → 第一级子项，## → 其子项，依此类推）。清单任务在各子项内排序，不跨级；整项顺序仍可在项目列表里拖动。").addToggle((t) => {
+      t.setValue(getExpandHeadings(this.plugin.settings));
+      t.onChange(async (v) => {
+        const s2 = this.plugin.settings;
+        if (v && !s2.expandHeadings)
+          snapshotBeforeHeadings(s2);
+        s2.expandHeadings = v;
+        if (v) {
+          const walk = async (list2) => {
+            for (const it of list2) {
+              await expandHeadingsFor(this.app, s2, it);
+              await walk(it.children);
+            }
+          };
+          await walk(s2.projects);
+        } else if (!restoreBeforeHeadings(s2)) {
+          collapseAutoChildren(s2);
+        }
         await this.plugin.save();
         await this.plugin.refreshViews();
-      });
-      return d;
-    });
-    containerEl.createEl("h3", { text: "自定义列（读取 gogoga 备注「列名：值」）" });
-    containerEl.createEl("p", {
-      cls: "tlb-hint",
-      text: "列名精确匹配备注里的键（列叫「负责人」只认「负责人：」，不认「owner:」）。勾选的列才显示；可少于实际备注项。列值可点击编辑并写回原笔记；父级备注作为子级默认值，子级手写值优先。"
-    });
-    const colList = containerEl.createDiv({ cls: "tlb-cols" });
-    const drawCols = () => {
-      colList.empty();
-      const cols = getColumns(this.plugin.settings);
-      if (!cols.length)
-        colList.createEl("div", { cls: "tlb-hint", text: "还没有自定义列。" });
-      for (const col of cols) {
-        const row = colList.createDiv({ cls: "tlb-col-row" });
-        const cb = row.createEl("input", { type: "checkbox", title: "是否显示该列" });
-        cb.checked = col.visible !== false;
-        cb.onclick = async () => {
-          setColumnVisible(this.plugin.settings, col.id, cb.checked);
-          await this.plugin.save();
-          await this.plugin.refreshViews();
-        };
-        row.createEl("span", { cls: "tlb-col-key", text: col.key });
-        row.createEl("span", { cls: "tlb-col-label-note", text: col.label && col.label !== col.key ? "→ " + col.label : "" });
-        if (col.previousKeys && col.previousKeys.length) {
-          row.createEl("span", { cls: "tlb-col-prev", text: "旧名：" + col.previousKeys.join("、") });
-        }
-        const up = row.createEl("button", { text: "↑", title: "上移列" });
-        up.onclick = async () => {
-          const i = cols.indexOf(col);
-          if (i > 0 && reorderColumns(this.plugin.settings, col.id, cols[i - 1].id)) {
-            await this.plugin.save();
-            drawCols();
-            await this.plugin.refreshViews();
-          }
-        };
-        const edit = row.createEl("button", { text: "✎", title: "改列名/表头" });
-        edit.onclick = () => {
-          const newKey = window.prompt("列名（精确匹配备注的键）：", col.key);
-          if (newKey === null)
-            return;
-          const newLabel = window.prompt("表头显示名（留空同列名）：", col.label || col.key);
-          if (newLabel === null)
-            return;
-          const oldKey = col.key;
-          if (newKey.trim())
-            renameColumn(this.plugin.settings, col.id, newKey.trim());
-          col.label = newLabel.trim() || newKey.trim() || oldKey;
-          void this.plugin.save().then(() => {
-            drawCols();
-            void this.plugin.refreshViews();
-          });
-          if (newKey.trim() && newKey.trim() !== oldKey) {
-            new import_obsidian.Notice("列名已改为「" + newKey.trim() + "」。旧备注会在编辑对应任务时自动同步；也可在项目/任务上右键「更新备注名到本级及子级」立即批量改。");
-          }
-        };
-        const del = row.createEl("button", { text: "×", title: "删除列（不改笔记内容）" });
-        del.onclick = async () => {
-          if (!window.confirm("删除列「" + col.key + "」？不会改动笔记里的备注内容。"))
-            return;
-          removeColumn(this.plugin.settings, col.id);
-          await this.plugin.save();
-          drawCols();
-          await this.plugin.refreshViews();
-        };
-      }
-    };
-    drawCols();
-    new import_obsidian.Setting(containerEl).addButton((b) => b.setButtonText("＋ 添加自定义列").onClick(() => {
-      const key = window.prompt("新列名（如：负责人、截止、优先级）：");
-      if (!key || !key.trim())
-        return;
-      if (addColumn(this.plugin.settings, key.trim())) {
-        void this.plugin.save().then(() => {
-          drawCols();
-          void this.plugin.refreshViews();
-        });
-      } else {
-        new import_obsidian.Notice("列名「" + key.trim() + "」已存在");
-      }
-    }));
-    new import_obsidian.Setting(containerEl).addButton((b) => b.setButtonText("＋ 添加项目").setCta().onClick(() => {
-      new ProjectModal(this.app, "添加项目", { name: "", link: "" }, async (data) => {
-        addProject(this.plugin.settings, data, null);
-        await this.plugin.save();
         this.display();
+      });
+      return t;
+    });
+    new import_obsidian.Setting(containerEl).addButton((b) => b.setButtonText("＋ 添加项目").setCta().onClick(() => {
+      new ProjectModal(this.app, "添加项目", { name: "", link: "" }, (data) => {
+        void applyProjectLinks(this.plugin, this.app, null, null, data).then(() => this.display());
       }).open();
     }));
     const list = containerEl.createDiv({ cls: "tlb-settings-list" });
@@ -2486,7 +2558,7 @@ var TaskListSettingTab = class extends import_obsidian.PluginSettingTab {
         const num = partNo(prefix, i);
         const row = list.createDiv({ cls: "tlb-settings-row" });
         row.style.paddingLeft = 8 + depth * 18 + "px";
-        row.createEl("span", { cls: "tlb-num", text: num + "." });
+        row.createEl("span", { cls: "tlb-num", text: compactNumber(num) + "." });
         row.createEl("span", { cls: "tlb-settings-name", text: displayName(it) });
         row.createEl("span", { cls: "tlb-settings-link", text: it.link || "手工行" });
         const up = row.createEl("button", { text: "↑", title: "上移" });
@@ -2505,32 +2577,149 @@ var TaskListSettingTab = class extends import_obsidian.PluginSettingTab {
         };
         const child = row.createEl("button", { text: "＋子项", title: "添加子项目" });
         child.onclick = () => {
-          new ProjectModal(this.app, "添加子项目", { name: "", link: "" }, async (data) => {
-            addProject(this.plugin.settings, data, it.id);
-            await this.plugin.save();
-            this.display();
+          new ProjectModal(this.app, "添加子项目", { name: "", link: "" }, (data) => {
+            void applyProjectLinks(this.plugin, this.app, null, it.id, data).then(() => this.display());
           }).open();
         };
         const edit = row.createEl("button", { text: "✎", title: "编辑" });
         edit.onclick = () => {
-          new ProjectModal(this.app, "编辑项目", { name: it.name, link: it.link }, async (data) => {
-            updateProject(this.plugin.settings, it.id, data);
-            await this.plugin.save();
-            this.display();
+          new ProjectModal(this.app, "编辑项目", { name: it.name, link: it.link }, (data) => {
+            void applyProjectLinks(this.plugin, this.app, it.id, null, data).then(() => this.display());
           }).open();
         };
-        const del = row.createEl("button", { text: "×", title: "删除" });
-        del.onclick = async () => {
-          if (!window.confirm("删除「" + displayName(it) + "」及其所有子项目？"))
-            return;
-          removeProject(this.plugin.settings, it.id);
+        const arc = row.createEl("button", { text: "存档", title: "存档（可从下方恢复）" });
+        arc.onclick = async () => {
+          archiveProject(this.plugin.settings, it.id);
           await this.plugin.save();
           this.display();
+          await this.plugin.refreshViews();
+        };
+        const del = row.createEl("button", { text: "×", title: "删除（移入已删除项目）" });
+        del.onclick = async () => {
+          if (!window.confirm("删除「" + displayName(it) + "」及其所有子项目？项目会进入「已删除项目」备份。"))
+            return;
+          trashProject(this.plugin.settings, it.id, Date.now());
+          await this.plugin.save();
+          this.display();
+          await this.plugin.refreshViews();
         };
         draw(it.children, depth + 1, num);
       }
     };
     draw(this.plugin.settings.projects, 0, "");
+    containerEl.createEl("h3", { text: "备份与同步" });
+    const s = this.plugin.settings;
+    new import_obsidian.Setting(containerEl).setName("设置同步笔记").setDesc("输入笔记关键词后回车即关联（只显示笔记名，不用 [[ ]] 和 .md），也可点 🔍 选取精确笔记；data.json 会镜像到这篇 md，笔记里改 [[笔记名]] 后保存会自动反向更新项目链接。").addText((t) => {
+      t.setValue(normalizeNoteName(s.syncNote || DEFAULT_SYNC_NOTE));
+      t.setPlaceholder("输入笔记关键词，回车关联");
+      const input = t.inputEl;
+      const box = input.parentElement || input;
+      const suggest = box.createDiv({ cls: "tlb-picker-suggest tlb-sync-suggest" });
+      suggest.style.display = "none";
+      let hits = [];
+      const apply = (file) => {
+        s.syncNote = file.basename;
+        s.syncNotePath = file.path;
+        t.setValue(file.basename);
+        suggest.empty();
+        suggest.style.display = "none";
+        void this.plugin.save().then(() => new import_obsidian.Notice("同步笔记已关联：" + file.path));
+      };
+      const search = () => {
+        suggest.empty();
+        const q = normalizeNoteName(input.value).toLowerCase();
+        hits = this.app.vault.getMarkdownFiles().filter((f) => !q || f.basename.toLowerCase().includes(q) || f.path.toLowerCase().includes(q)).sort((a, b) => a.path.length - b.path.length).slice(0, 8);
+        for (const f of hits) {
+          const b = suggest.createEl("button", { cls: "tlb-picker-item", text: f.basename });
+          b.title = f.path;
+          b.onclick = () => apply(f);
+        }
+        suggest.style.display = hits.length ? "block" : "none";
+      };
+      t.onChange((v) => {
+        const name = normalizeNoteName(v);
+        s.syncNote = name;
+        const stillThere = !!s.syncNotePath && this.app.vault.getMarkdownFiles().some((f) => f.basename === name && f.path === s.syncNotePath);
+        if (!stillThere)
+          s.syncNotePath = "";
+        search();
+        void this.plugin.saveData(s);
+      });
+      input.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter")
+          return;
+        e.preventDefault();
+        if (hits.length)
+          apply(hits[0]);
+      });
+      return t;
+    }).addButton((b) => b.setButtonText("🔍 搜索笔记").onClick(() => {
+      new NotePickerModal(this.app, (name, file) => {
+        s.syncNote = name;
+        s.syncNotePath = file.path;
+        void this.plugin.save().then(() => {
+          new import_obsidian.Notice("同步笔记已关联：" + file.path);
+          this.display();
+        });
+      }, true).open();
+    }));
+    new import_obsidian.Setting(containerEl).setName("已删除项目保留天数").setDesc("点 × 删除的项目会保留在 md 镜像里，超过天数后自动清理；0 = 永久保留。").addText((t) => {
+      t.setValue(String(typeof s.deletedRetentionDays === "number" ? s.deletedRetentionDays : 30));
+      t.onChange(async (v) => {
+        const n = Number(v);
+        if (!Number.isFinite(n) || n < 0)
+          return;
+        s.deletedRetentionDays = Math.floor(n);
+        await this.plugin.save();
+      });
+      return t;
+    });
+    new import_obsidian.Setting(containerEl).setName("同步笔记操作").setDesc("立即写入：data.json → md；从笔记恢复：手动改过 md 后点此写回 data.json。").addButton((b) => b.setButtonText("立即写入同步笔记").onClick(async () => {
+      await this.plugin.writeMirror();
+    })).addButton((b) => b.setButtonText("从笔记恢复").setCta().onClick(async () => {
+      const n = await this.plugin.syncFromMirror(true);
+      new import_obsidian.Notice(n ? "已从同步笔记更新 " + n + " 处" : "同步笔记与当前设置一致");
+      this.display();
+    }));
+    const dump = (title, list2, restore) => {
+      containerEl.createEl("h4", { text: title + "（" + list2.length + "）" });
+      const box = containerEl.createDiv({ cls: "tlb-settings-list" });
+      if (!list2.length)
+        box.createEl("div", { cls: "tlb-hint", text: "（无）" });
+      for (const it of list2) {
+        const row = box.createDiv({ cls: "tlb-settings-row" });
+        row.createEl("span", { cls: "tlb-settings-name", text: displayName(it) });
+        row.createEl("span", { cls: "tlb-settings-link", text: it.link || "手工行" });
+        const btn = row.createEl("button", { text: "恢复到项目列表" });
+        btn.onclick = async () => {
+          if (restore(it.id)) {
+            await this.plugin.save();
+            this.display();
+            await this.plugin.refreshViews();
+          }
+        };
+      }
+    };
+    dump("存档项目", getArchived(s), (id) => restoreArchived(s, id));
+    const deleted = getDeleted(s);
+    containerEl.createEl("h4", { text: "已删除项目（" + deleted.length + "，保留 " + (typeof s.deletedRetentionDays === "number" ? s.deletedRetentionDays : 30) + " 天）" });
+    const delBox = containerEl.createDiv({ cls: "tlb-settings-list" });
+    if (!deleted.length)
+      delBox.createEl("div", { cls: "tlb-hint", text: "（无）" });
+    for (const d of deleted) {
+      const row = delBox.createDiv({ cls: "tlb-settings-row" });
+      row.createEl("span", { cls: "tlb-settings-link", text: new Date(d.at).toLocaleDateString("zh-CN") });
+      row.createEl("span", { cls: "tlb-settings-name", text: displayName(d.item) });
+      row.createEl("span", { cls: "tlb-settings-link", text: d.item.link || "手工行" });
+      const btn = row.createEl("button", { text: "恢复" });
+      btn.onclick = async () => {
+        if (restoreDeleted(s, d.item.id)) {
+          await this.plugin.save();
+          this.display();
+          await this.plugin.refreshViews();
+        }
+      };
+    }
   }
 };
 var TaskListPlugin = class extends import_obsidian.Plugin {
@@ -2538,6 +2727,7 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
     super(...arguments);
     this.settings = makeSettings();
     this.timer = null;
+    this.mirrorWriting = false;
   }
   async onload() {
     try {
@@ -2565,9 +2755,35 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
       }
     });
     this.addSettingTab(new TaskListSettingTab(this.app, this));
+    const dropped = pruneDeleted(this.settings);
+    if (dropped)
+      void this.saveData(this.settings);
     this.registerEvent(this.app.vault.on("modify", (file) => {
-      if (file instanceof import_obsidian.TFile && file.extension === "md")
-        this.scheduleRefresh(file.path);
+      if (!(file instanceof import_obsidian.TFile) || file.extension !== "md")
+        return;
+      if (isSyncNotePath(file.path, this.settings) && !this.mirrorWriting) {
+        if (this.timer !== null)
+          window.clearTimeout(this.timer);
+        this.timer = window.setTimeout(() => {
+          this.timer = null;
+          void this.syncFromMirror();
+        }, 500);
+        return;
+      }
+      this.scheduleRefresh(file.path);
+    }));
+    this.registerEvent(this.app.vault.on("rename", (file, oldPath) => {
+      if (!(file instanceof import_obsidian.TFile) || file.extension !== "md")
+        return;
+      const wasSync = isSyncNotePath(oldPath, this.settings);
+      if (wasSync) {
+        this.settings.syncNote = file.basename;
+        this.settings.syncNotePath = file.path;
+        void this.saveData(this.settings);
+      }
+      if (!renameLinkedNotes(this.settings, oldPath, file.path) && !wasSync)
+        return;
+      void this.save().then(() => this.refreshViews());
     }));
   }
   onunload() {
@@ -2576,6 +2792,70 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
   }
   async save() {
     await this.saveData(this.settings);
+    await this.writeMirror();
+  }
+  async writeMirror() {
+    const name = normalizeNoteName(this.settings.syncNote || DEFAULT_SYNC_NOTE);
+    if (!name) {
+      new import_obsidian.Notice("同步笔记名不能为空");
+      return false;
+    }
+    const text = serializeMirror(this.settings);
+    this.mirrorWriting = true;
+    try {
+      let file = await syncFileFor(this.app, this.settings);
+      if (!file) {
+        file = await this.app.vault.create(name + ".md", text);
+      } else {
+        const old = await this.app.vault.cachedRead(file);
+        const full = preserveFrontmatter(old, text);
+        if (old !== full)
+          await this.app.vault.modify(file, full);
+      }
+      this.settings.syncNote = file.basename;
+      this.settings.syncNotePath = file.path;
+      this.settings.syncAt = Date.now();
+      await this.saveData(this.settings);
+      new import_obsidian.Notice("已写入同步笔记：" + file.path);
+      return true;
+    } catch (e) {
+      new import_obsidian.Notice("写入同步笔记失败：" + (e instanceof Error ? e.message : String(e)));
+      return false;
+    } finally {
+      this.mirrorWriting = false;
+    }
+  }
+  async syncFromMirror(interactive = false) {
+    const file = await syncFileFor(this.app, this.settings);
+    if (!(file instanceof import_obsidian.TFile)) {
+      if (interactive)
+        new import_obsidian.Notice("找不到同步笔记：" + normalizeNoteName(this.settings.syncNote || DEFAULT_SYNC_NOTE));
+      return 0;
+    }
+    if (this.settings.syncNotePath !== file.path) {
+      this.settings.syncNotePath = file.path;
+      this.settings.syncNote = file.basename;
+      await this.saveData(this.settings);
+    }
+    let text = "";
+    try {
+      text = await this.app.vault.cachedRead(file);
+    } catch (_e) {
+      return 0;
+    }
+    const changes = applyMirror(this.settings, text);
+    if (!changes.length)
+      return 0;
+    this.mirrorWriting = true;
+    try {
+      await this.saveData(this.settings);
+    } finally {
+      this.mirrorWriting = false;
+    }
+    await this.refreshViews();
+    if (interactive)
+      new import_obsidian.Notice("已同步 " + changes.length + " 处：" + changes.slice(0, 3).join("；"));
+    return changes.length;
   }
   views() {
     const out = [];

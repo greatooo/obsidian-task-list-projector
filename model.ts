@@ -1,5 +1,5 @@
 /**
- * TaskList 0.0.2 — project tree model (pure logic, no Obsidian dependency).
+ * TaskList model — project tree model (pure logic, no Obsidian dependency).
  * Projects are stored in the plugin's own data.json, NOT in a note's frontmatter.
  */
 
@@ -11,28 +11,23 @@ export interface ProjectItem {
   link: string;
   children: ProjectItem[];
   collapsed?: boolean;
-  /** Project-level custom-column notes: column key -> value (stored in data.json). */
-  notes?: Record<string, string>;
-}
-
-/** How custom columns are surfaced in the board. */
-export type ColumnDisplayMode = "hover" | "inline";
-
-/** A user-defined column whose value is read from a gogoga note `key：value`. */
-export interface CustomColumn {
-  id: string;
-  /** Exact note key, e.g. "负责人". */
-  key: string;
-  /** Header label; defaults to key. */
-  label: string;
-  /** Whether this column participates in display (hover detail / inline table). */
-  visible?: boolean;
-  /** Historical keys for lazy migration after a rename (most recent first). */
-  previousKeys?: string[];
+  /** Generated from a note's markdown headings (0.0.9); replaced on re-expand. */
+  auto?: boolean;
 }
 
 /** Checklist items whose text is empty (e.g. `- [ ] ` with nothing after it). */
 export type EmptyTaskMode = "include" | "exclude";
+
+/** A task pinned into the summary list (may also stay in its original project). */
+export interface PinnedRef {
+  id: string;
+  /** Original project id (where the task really lives). */
+  projectId: string;
+  /** 0-based line in the source note. */
+  line: number;
+  /** Fallback text if the line moved. */
+  text: string;
+}
 
 export interface BoardSettings {
   projects: ProjectItem[];
@@ -42,10 +37,46 @@ export interface BoardSettings {
   emptyTaskMode?: EmptyTaskMode;
   /** Show unfinished tasks first, group finished ones last. Default false. */
   sortDoneLast?: boolean;
-  /** User-defined columns read from gogoga notes. */
-  columns?: CustomColumn[];
-  /** "hover" (Ctrl+hover / long-press detail) or "inline" (extra table columns). */
-  columnDisplayMode?: ColumnDisplayMode;
+  /** 0.0.9: expand a whole-note child into nested markdown-heading children. */
+  expandHeadings?: boolean;
+  /** 0.0.9: tasks repeated in the pinned summary. */
+  pinned?: PinnedRef[];
+  /** 0.1.0: project tree snapshot taken before heading expansion was enabled. */
+  headingBefore?: ProjectItem[] | null;
+  /** 0.1.0: archived projects (right-click -> archive), hidden from the board. */
+  archived?: ProjectItem[];
+  /** 0.1.0: deleted projects kept for a while so a rename can be repaired. */
+  deleted?: TrashedProject[];
+  /** 0.1.0: days to keep deleted projects. 0 = forever. Default 30. */
+  deletedRetentionDays?: number;
+  /** 0.1.0: plain note name shown in the settings field (no [[ ]] / .md). */
+  syncNote?: string;
+  /** 0.1.1: exact vault-relative path of the picked note; disambiguates same-name notes. */
+  syncNotePath?: string;
+  /** 0.1.0: last successful mirror write (epoch ms). */
+  syncAt?: number;
+}
+
+/** A deleted project kept in the trash with the time of deletion. */
+export interface TrashedProject {
+  item: ProjectItem;
+  at: number;
+}
+
+/**
+ * Show a note reference as a plain note name: no [[ ]], no .md, no path,
+ * no heading / block / alias. Used by the sync-note field and data.json.
+ */
+export function normalizeNoteName(raw: unknown): string {
+  let s = String(raw == null ? "" : raw).trim();
+  const wiki = /^\[\[([^\]]*)\]\]$/.exec(s);
+  if (wiki) s = wiki[1];
+  const pipe = s.indexOf("|");
+  if (pipe >= 0) s = s.slice(0, pipe);
+  const hash = s.indexOf("#");
+  if (hash >= 0) s = s.slice(0, hash);
+  s = s.replace(/\.md$/i, "").trim();
+  return s.split("/").pop() || s;
 }
 
 export function makeSettings(): BoardSettings {
@@ -54,22 +85,16 @@ export function makeSettings(): BoardSettings {
     taskOrder: {},
     emptyTaskMode: "include",
     sortDoneLast: false,
-    columns: [],
-    columnDisplayMode: "inline",
+    expandHeadings: false,
+    pinned: [],
+    headingBefore: null,
+    archived: [],
+    deleted: [],
+    deletedRetentionDays: 30,
+    syncNote: "Task List Projector设置同步",
+    syncNotePath: "",
+    syncAt: 0,
   };
-}
-
-export function getColumnDisplayMode(s: BoardSettings): ColumnDisplayMode {
-  return s.columnDisplayMode === "hover" ? "hover" : "inline";
-}
-
-export function getColumns(s: BoardSettings): CustomColumn[] {
-  return Array.isArray(s.columns) ? s.columns : [];
-}
-
-/** Columns that actually participate in display (visible !== false). */
-export function getVisibleColumns(s: BoardSettings): CustomColumn[] {
-  return getColumns(s).filter((c) => c.visible !== false);
 }
 
 export function getEmptyTaskMode(s: BoardSettings): EmptyTaskMode {
@@ -80,14 +105,29 @@ export function getSortDoneLast(s: BoardSettings): boolean {
   return s.sortDoneLast === true;
 }
 
+export function getExpandHeadings(s: BoardSettings): boolean {
+  return s.expandHeadings === true;
+}
+
+export function getPinned(s: BoardSettings): PinnedRef[] {
+  return Array.isArray(s.pinned) ? s.pinned : [];
+}
+
 let counter = 0;
 export function makeId(): string {
   counter += 1;
   return "p" + Date.now().toString(36) + counter.toString(36);
 }
 
-export function newProject(name: string, link: string): ProjectItem {
-  return { id: makeId(), name: String(name || "").trim(), link: String(link || "").trim(), children: [], collapsed: false };
+export function newProject(name: string, link: string, auto = false): ProjectItem {
+  return {
+    id: makeId(),
+    name: String(name || "").trim(),
+    link: String(link || "").trim(),
+    children: [],
+    collapsed: false,
+    auto,
+  };
 }
 
 /** What the table shows in the name column. */
@@ -149,6 +189,8 @@ export function removeProject(settings: BoardSettings, id: string): boolean {
   const hit = locate(settings.projects, id);
   if (!hit) return false;
   hit.arr.splice(hit.idx, 1);
+  // Pinned refs pointing at a deleted project become stale: drop them.
+  if (settings.pinned) settings.pinned = settings.pinned.filter((p) => p.projectId !== id);
   return true;
 }
 
@@ -198,6 +240,7 @@ export function countAll(settings: BoardSettings): number {
 export function normalizeSettings(raw: unknown): BoardSettings {
   const out = makeSettings();
   if (!raw || typeof raw !== "object") return out;
+  // Snapshots / trash keep their original ids so pins and links stay valid.
   const src = raw as { projects?: unknown };
   if (!Array.isArray(src.projects)) return out;
   const clean = (list: unknown[], seen: Set<string>): ProjectItem[] => {
@@ -208,19 +251,13 @@ export function normalizeSettings(raw: unknown): BoardSettings {
       let id = typeof o.id === "string" && o.id ? o.id : makeId();
       if (seen.has(id)) id = makeId();
       seen.add(id);
-      const notes: Record<string, string> = {};
-      if (o.notes && typeof o.notes === "object") {
-        for (const [k, v] of Object.entries(o.notes as Record<string, unknown>)) {
-          if (typeof k === "string" && k && typeof v === "string") notes[k] = v;
-        }
-      }
       arr.push({
         id,
         name: typeof o.name === "string" ? o.name : "",
         link: typeof o.link === "string" ? o.link : "",
         children: Array.isArray(o.children) ? clean(o.children, seen) : [],
         collapsed: o.collapsed === true,
-        notes,
+        auto: o.auto === true,
       });
     }
     return arr;
@@ -229,30 +266,47 @@ export function normalizeSettings(raw: unknown): BoardSettings {
   const rawMode = (raw as { emptyTaskMode?: unknown }).emptyTaskMode;
   out.emptyTaskMode = rawMode === "exclude" ? "exclude" : "include";
   out.sortDoneLast = (raw as { sortDoneLast?: unknown }).sortDoneLast === true;
-  out.columnDisplayMode = (raw as { columnDisplayMode?: unknown }).columnDisplayMode === "hover"
-    ? "hover"
-    : "inline";
-  const rawCols = (raw as { columns?: unknown }).columns;
-  if (Array.isArray(rawCols)) {
-    const seenIds = new Set<string>();
-    for (const v of rawCols) {
+  out.expandHeadings = (raw as { expandHeadings?: unknown }).expandHeadings === true;
+  const seenOther = new Set<string>();
+  const rawBefore = (raw as { headingBefore?: unknown }).headingBefore;
+  out.headingBefore = Array.isArray(rawBefore) ? clean(rawBefore, seenOther) : null;
+  const rawArchived = (raw as { archived?: unknown }).archived;
+  out.archived = Array.isArray(rawArchived) ? clean(rawArchived, seenOther) : [];
+  const rawDeleted = (raw as { deleted?: unknown }).deleted;
+  if (Array.isArray(rawDeleted)) {
+    for (const v of rawDeleted) {
       if (!v || typeof v !== "object") continue;
-      const o = v as Partial<CustomColumn>;
-      let id = typeof o.id === "string" && o.id ? o.id : makeId();
-      if (seenIds.has(id)) id = makeId();
-      seenIds.add(id);
-      const key = typeof o.key === "string" ? o.key.trim() : "";
-      if (!key) continue;
-      const prev = Array.isArray(o.previousKeys)
-        ? (o.previousKeys as unknown[]).filter((k): k is string => typeof k === "string" && !!k)
-        : [];
-      out.columns!.push({
-        id,
-        key,
-        label: typeof o.label === "string" && o.label ? o.label : key,
-        visible: o.visible !== false,
-        previousKeys: prev,
+      const o = v as Partial<TrashedProject>;
+      if (!o.item || typeof o.item !== "object") continue;
+      const one = clean([o.item], seenOther);
+      if (!one.length) continue;
+      out.deleted!.push({
+        item: one[0],
+        at: typeof o.at === "number" && Number.isFinite(o.at) ? o.at : Date.now(),
       });
+    }
+  }
+  const days = (raw as { deletedRetentionDays?: unknown }).deletedRetentionDays;
+  out.deletedRetentionDays = typeof days === "number" && Number.isFinite(days) && days >= 0
+    ? Math.floor(days) : 30;
+  const note = (raw as { syncNote?: unknown }).syncNote;
+  out.syncNote = normalizeNoteName(note) || "Task List Projector设置同步";
+  const notePath = (raw as { syncNotePath?: unknown }).syncNotePath;
+  out.syncNotePath = typeof notePath === "string" && notePath.trim() ? notePath.trim() : "";
+  const at = (raw as { syncAt?: unknown }).syncAt;
+  out.syncAt = typeof at === "number" && Number.isFinite(at) ? at : 0;
+  const rawPinned = (raw as { pinned?: unknown }).pinned;
+  if (Array.isArray(rawPinned)) {
+    const seen = new Set<string>();
+    for (const v of rawPinned) {
+      if (!v || typeof v !== "object") continue;
+      const o = v as Partial<PinnedRef>;
+      const pid = typeof o.projectId === "string" ? o.projectId : "";
+      const line = typeof o.line === "number" && Number.isFinite(o.line) ? Math.max(0, Math.floor(o.line)) : -1;
+      if (!pid || line < 0) continue;
+      const id = typeof o.id === "string" && o.id && !seen.has(o.id) ? o.id : makeId();
+      seen.add(id);
+      out.pinned!.push({ id, projectId: pid, line, text: typeof o.text === "string" ? o.text : "" });
     }
   }
   const rawOrders = (raw as { taskOrder?: unknown }).taskOrder;
@@ -278,86 +332,196 @@ export function setTaskOrder(settings: BoardSettings, id: string, lines: number[
 }
 
 // ------------------------------------------------------------------ //
-// custom columns (v0.0.8)
+// pinned summary (v0.0.9)
 // ------------------------------------------------------------------ //
 
-export function addColumn(settings: BoardSettings, key: string, label?: string): CustomColumn | null {
-  const k = String(key || "").trim();
-  if (!k) return null;
-  if (!settings.columns) settings.columns = [];
-  if (settings.columns.some((c) => c.key === k)) return null;
-  const col: CustomColumn = {
-    id: makeId(),
-    key: k,
-    label: (label && String(label).trim()) || k,
-    visible: true,
-    previousKeys: [],
-  };
-  settings.columns.push(col);
-  return col;
+export function pinTask(settings: BoardSettings, projectId: string, line: number, text: string): boolean {
+  if (!settings.pinned) settings.pinned = [];
+  if (settings.pinned.some((p) => p.projectId === projectId && p.line === line)) return false;
+  settings.pinned.push({ id: makeId(), projectId, line, text: String(text || "") });
+  return true;
 }
 
-export function removeColumn(settings: BoardSettings, id: string): boolean {
-  const cols = getColumns(settings);
-  const idx = cols.findIndex((c) => c.id === id);
-  if (idx < 0) return false;
-  cols.splice(idx, 1);
+export function unpinTask(settings: BoardSettings, projectId: string, line: number): boolean {
+  if (!settings.pinned) return false;
+  const before = settings.pinned.length;
+  settings.pinned = settings.pinned.filter((p) => !(p.projectId === projectId && p.line === line));
+  return settings.pinned.length !== before;
+}
+
+export function isPinned(settings: BoardSettings, projectId: string, line: number): boolean {
+  return getPinned(settings).some((p) => p.projectId === projectId && p.line === line);
+}
+
+/** Replace only auto-generated heading children, keeping manual children. */
+export function setAutoChildren(item: ProjectItem, children: ProjectItem[]): void {
+  const manual = item.children.filter((c) => !c.auto);
+  item.children = children.concat(manual);
+  item.collapsed = false;
+}
+
+// ------------------------------------------------------------------ //
+// 0.1.0 — heading snapshot / archive / trash / rename repair
+// ------------------------------------------------------------------ //
+
+function cloneTree(list: ProjectItem[]): ProjectItem[] {
+  return JSON.parse(JSON.stringify(list || [])) as ProjectItem[];
+}
+
+function containsId(item: ProjectItem, id: string): boolean {
+  if (item.id === id) return true;
+  return (item.children || []).some((c) => containsId(c, id));
+}
+
+function dropPinsFor(settings: BoardSettings, item: ProjectItem): void {
+  if (!settings.pinned) return;
+  settings.pinned = settings.pinned.filter((p) => !containsId(item, p.projectId));
+}
+
+/** Save the pre-expansion tree once, so turning the switch off restores it. */
+export function snapshotBeforeHeadings(settings: BoardSettings): boolean {
+  if (settings.headingBefore && settings.headingBefore.length) return false;
+  settings.headingBefore = cloneTree(settings.projects);
   return true;
+}
+
+/** Restore the saved tree. Returns false when no snapshot exists. */
+export function restoreBeforeHeadings(settings: BoardSettings): boolean {
+  if (!settings.headingBefore) return false;
+  settings.projects = cloneTree(settings.headingBefore);
+  settings.headingBefore = null;
+  return true;
+}
+
+/** Fallback: keep only the top level of auto-generated heading/task children. */
+export function collapseAutoChildren(settings: BoardSettings): number {
+  let n = 0;
+  const walk = (list: ProjectItem[]): void => {
+    for (const it of list) {
+      if (it.children.length) {
+        const kept = it.children.filter((c) => !c.auto);
+        if (kept.length !== it.children.length) n += 1;
+        it.children = kept;
+      }
+      walk(it.children);
+    }
+  };
+  walk(settings.projects);
+  return n;
+}
+
+export function getArchived(settings: BoardSettings): ProjectItem[] {
+  return Array.isArray(settings.archived) ? settings.archived : [];
+}
+
+export function getDeleted(settings: BoardSettings): TrashedProject[] {
+  return Array.isArray(settings.deleted) ? settings.deleted : [];
+}
+
+/** Right-click -> archive: hide from the board but keep for later restore. */
+export function archiveProject(settings: BoardSettings, id: string): boolean {
+  const hit = locate(settings.projects, id);
+  if (!hit) return false;
+  const [item] = hit.arr.splice(hit.idx, 1);
+  if (!settings.archived) settings.archived = [];
+  settings.archived.push(item);
+  dropPinsFor(settings, item);
+  return true;
+}
+
+export function restoreArchived(settings: BoardSettings, id: string): boolean {
+  const list = getArchived(settings);
+  const idx = list.findIndex((it) => it.id === id || containsId(it, id));
+  if (idx < 0) return false;
+  const [item] = list.splice(idx, 1);
+  settings.projects.push(item);
+  return true;
+}
+
+/** Delete button: move into a timestamped trash instead of dropping data. */
+export function trashProject(settings: BoardSettings, id: string, now = Date.now()): boolean {
+  const hit = locate(settings.projects, id);
+  if (!hit) return false;
+  const [item] = hit.arr.splice(hit.idx, 1);
+  if (!settings.deleted) settings.deleted = [];
+  settings.deleted.push({ item, at: now });
+  dropPinsFor(settings, item);
+  return true;
+}
+
+/** Drop trashed projects older than the retention window (0 = keep forever). */
+export function pruneDeleted(settings: BoardSettings, now = Date.now()): number {
+  const list = getDeleted(settings);
+  const days = typeof settings.deletedRetentionDays === "number" ? settings.deletedRetentionDays : 30;
+  if (days <= 0) return 0;
+  const cutoff = now - days * 86_400_000;
+  const keep = list.filter((d) => d.at >= cutoff);
+  const dropped = list.length - keep.length;
+  settings.deleted = keep;
+  return dropped;
+}
+
+export function restoreDeleted(settings: BoardSettings, id: string): boolean {
+  const list = getDeleted(settings);
+  const idx = list.findIndex((d) => d.item.id === id || containsId(d.item, id));
+  if (idx < 0) return false;
+  const [entry] = list.splice(idx, 1);
+  settings.projects.push(entry.item);
+  return true;
+}
+
+/** Every project tree that can hold a wikilink (board, snapshot, archive, trash). */
+export function allProjectTrees(settings: BoardSettings): ProjectItem[][] {
+  const out: ProjectItem[][] = [settings.projects];
+  if (settings.headingBefore) out.push(settings.headingBefore);
+  if (settings.archived) out.push(settings.archived);
+  for (const d of getDeleted(settings)) out.push([d.item]);
+  return out;
+}
+
+function stripMd(p: string): string {
+  return String(p || "").replace(/\.md$/i, "");
 }
 
 /**
- * Rename a column key. The old key is remembered in previousKeys so existing
- * notes keep displaying their value until the task is edited (lazy migration).
+ * Repair wikilinks after Obsidian renames/moves a note. Keeps #heading / ^block
+ * / |alias and the original path style (short name vs full path).
  */
-export function renameColumn(settings: BoardSettings, id: string, newKey: string): string | null {
-  const col = getColumns(settings).find((c) => c.id === id);
-  const k = String(newKey || "").trim();
-  if (!col || !k || col.key === k) return null;
-  const old = col.key;
-  if (!col.previousKeys) col.previousKeys = [];
-  if (!col.previousKeys.includes(old)) col.previousKeys.unshift(old);
-  col.key = k;
-  if (!col.label || col.label === old) col.label = k;
-  return old;
-}
-
-export function setColumnVisible(settings: BoardSettings, id: string, visible: boolean): boolean {
-  const col = getColumns(settings).find((c) => c.id === id);
-  if (!col) return false;
-  col.visible = visible !== false;
-  return true;
-}
-
-/** Drag & drop: move column `fromId` to the position of `toId`. */
-export function reorderColumns(settings: BoardSettings, fromId: string, toId: string): boolean {
-  if (fromId === toId) return false;
-  const cols = getColumns(settings);
-  const from = cols.findIndex((c) => c.id === fromId);
-  const to = cols.findIndex((c) => c.id === toId);
-  if (from < 0 || to < 0) return false;
-  const [moved] = cols.splice(from, 1);
-  cols.splice(to, 0, moved);
-  return true;
-}
-
-/** Set / clear a project-level note value in data.json (no source-note write). */
-export function setProjectNote(settings: BoardSettings, projectId: string, key: string, value: string): boolean {
-  const hit = locate(settings.projects, projectId);
-  if (!hit) return false;
-  if (!hit.item.notes) hit.item.notes = {};
-  const v = String(value ?? "").trim();
-  if (v) hit.item.notes[key] = v;
-  else delete hit.item.notes[key];
-  return true;
-}
-
-/** Rename a note key in a project's own notes (data.json). */
-export function renameProjectNoteKey(settings: BoardSettings, projectId: string, from: string, to: string): boolean {
-  const hit = locate(settings.projects, projectId);
-  if (!hit || !hit.item.notes || !from || !to || from === to) return false;
-  if (!Object.prototype.hasOwnProperty.call(hit.item.notes, from)) return false;
-  const v = hit.item.notes[from];
-  delete hit.item.notes[from];
-  hit.item.notes[to] = v;
-  return true;
+export function renameLinkedNotes(settings: BoardSettings, oldPath: string, newPath: string): number {
+  const oldFull = stripMd(oldPath);
+  const newFull = stripMd(newPath);
+  const oldBase = oldFull.split("/").pop() || oldFull;
+  const newBase = newFull.split("/").pop() || newFull;
+  if (!oldFull || !newFull || oldFull === newFull) return 0;
+  let changed = 0;
+  const rewrite = (link: string): string => {
+    const m = /^\[\[([^\]]+)\]\]$/.exec(String(link || "").trim());
+    if (!m) return link;
+    const inner = m[1];
+    const pipe = inner.indexOf("|");
+    const target = pipe >= 0 ? inner.slice(0, pipe) : inner;
+    const alias = pipe >= 0 ? inner.slice(pipe) : "";
+    const hash = target.indexOf("#");
+    const part = hash >= 0 ? target.slice(0, hash) : target;
+    const rest = hash >= 0 ? target.slice(hash) : "";
+    const plain = stripMd(part.trim());
+    let next = "";
+    if (plain === oldFull || plain.startsWith(oldFull + "/")) {
+      next = newFull + plain.slice(oldFull.length);
+    } else if (plain === oldBase && newBase !== oldBase) {
+      next = newBase;
+    } else {
+      return link;
+    }
+    changed += 1;
+    return "[[" + next + rest + alias + "]]";
+  };
+  const walk = (list: ProjectItem[]): void => {
+    for (const it of list) {
+      if (it.link) it.link = rewrite(it.link);
+      walk(it.children || []);
+    }
+  };
+  for (const tree of allProjectTrees(settings)) walk(tree);
+  return changed;
 }

@@ -1,0 +1,211 @@
+/**
+ * Task List Projector 0.1.0 — markdown mirror of data.json.
+ * Pure serialisation / parsing, no Obsidian dependency (unit-testable).
+ */
+
+import {
+  BoardSettings,
+  ProjectItem,
+  allProjectTrees,
+  getArchived,
+  getDeleted,
+  getPinned,
+} from "./model";
+
+export const DEFAULT_SYNC_NOTE = "Task List Projector设置同步.md";
+const ID_MARK = /<!--\s*tlp:id=([A-Za-z0-9_-]+)\s*-->/;
+const WIKI = /\[\[([^\]]+)\]\]/;
+
+export interface MirrorRow {
+  id: string;
+  link: string;
+  indent: number;
+  text: string;
+  at: number;
+}
+
+export interface MirrorData {
+  pinned: MirrorRow[];
+  current: MirrorRow[];
+  archived: MirrorRow[];
+  deleted: MirrorRow[];
+  headingBefore: MirrorRow[];
+  retentionDays: number;
+}
+
+function rows(list: ProjectItem[], depth: number, out: MirrorRow[]): void {
+  for (const it of list) {
+    out.push({
+      id: it.id,
+      link: it.link || "",
+      indent: depth * 2,
+      text: it.name || "",
+      at: 0,
+    });
+    rows(it.children || [], depth + 1, out);
+  }
+}
+
+function line(row: MirrorRow, prefix = ""): string {
+  const body = row.link || (row.text ? "（手工行：" + row.text + "）" : "（手工行）");
+  return "-".repeat(1) + " ".repeat(1 + row.indent) + body + " <!-- tlp:id=" + row.id + " -->" + prefix;
+}
+
+/**
+ * Keep the target note's YAML frontmatter when rewriting the mirror body.
+ * Without this, picking a note that already has properties silently
+ * destroys them on the first mirror write.
+ */
+export function preserveFrontmatter(existing: string, body: string): string {
+  const old = String(existing || "");
+  const m = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(old);
+  if (!m) return body;
+  const nl = old.indexOf("\r\n") >= 0 ? "\r\n" : "\n";
+  return m[0].replace(/\r?\n/g, nl) + body.replace(/\n/g, nl);
+}
+
+/** Render the whole settings mirror as readable Chinese markdown. */
+export function serializeMirror(settings: BoardSettings): string {
+  const cur: MirrorRow[] = [];
+  rows(settings.projects, 0, cur);
+  const arc: MirrorRow[] = [];
+  rows(getArchived(settings), 0, arc);
+  const before: MirrorRow[] = [];
+  rows(settings.headingBefore || [], 0, before);
+  const del: MirrorRow[] = getDeleted(settings).map((d) => {
+    const o: MirrorRow[] = [];
+    rows([d.item], 0, o);
+    return { ...o[0], at: d.at };
+  });
+  const pinned: MirrorRow[] = getPinned(settings).map((p) => ({
+    id: p.projectId,
+    link: "",
+    indent: 0,
+    text: p.text || "",
+    at: p.line,
+  }));
+  const days = typeof settings.deletedRetentionDays === "number" ? settings.deletedRetentionDays : 30;
+  const out = [
+    "# Task List Projector 设置同步",
+    "",
+    "> 本笔记由插件自动写入。手动改下面 `[[笔记名]]` 的名字并保存，插件会把新链接反向同步回 data.json，任务不会断联；`<!-- tlp:id=... -->` 是匹配用的身份标记，请勿删除。",
+    "",
+    "## 置顶项目",
+  ];
+  if (!pinned.length) out.push("（无）");
+  for (const p of pinned) {
+    out.push("- 原项目 `" + p.id + "` · 行 " + (p.at + 1) + " · " + (p.text || "（任务文本缺失）"));
+  }
+  out.push("", "## 当前项目");
+  if (!cur.length) out.push("（无）");
+  for (const r of cur) out.push(line(r));
+  out.push("", "## 存档项目");
+  if (!arc.length) out.push("（无）");
+  for (const r of arc) out.push(line(r));
+  out.push("", "## 已删除项目（保留 " + days + " 天，0 = 永久保留）");
+  if (!del.length) out.push("（无）");
+  for (const r of del) {
+    out.push(line({ ...r, indent: 0 }, " · 删除于 " + new Date(r.at).toLocaleDateString("zh-CN")));
+  }
+  out.push("", "## 标题拆分前状态");
+  if (!before.length) out.push("（无）");
+  for (const r of before) out.push(line(r));
+  out.push("", "## 设置");
+  out.push("- 同步笔记：" + (settings.syncNote || DEFAULT_SYNC_NOTE));
+  out.push("- 已删除项目保留天数：" + days);
+  out.push("- 标题拆分为嵌套子项：" + (settings.expandHeadings ? "开" : "关"));
+  out.push("");
+  return out.join("\n");
+}
+
+/** Parse the mirror note back into rows keyed by section. */
+export function parseMirror(text: string): MirrorData {
+  const out: MirrorData = {
+    pinned: [], current: [], archived: [], deleted: [], headingBefore: [], retentionDays: 30,
+  };
+  const lines = String(text || "").split(/\r?\n/);
+  let section = "";
+  for (const raw of lines) {
+    if (/^##\s+/.test(raw)) {
+      section = raw.replace(/^##\s+/, "").trim();
+      continue;
+    }
+    const idm = ID_MARK.exec(raw);
+    if (!idm) continue;
+    const wm = WIKI.exec(raw);
+    const row: MirrorRow = {
+      id: idm[1],
+      link: wm ? "[[" + wm[1] + "]]" : "",
+      indent: Math.max(0, (raw.match(/^\s*/) || [""])[0].replace(/\t/g, "  ").length - 2),
+      text: "",
+      at: 0,
+    };
+    if (section.indexOf("当前项目") >= 0) out.current.push(row);
+    else if (section.indexOf("存档项目") >= 0) out.archived.push(row);
+    else if (section.indexOf("已删除项目") >= 0) out.deleted.push(row);
+    else if (section.indexOf("标题拆分前状态") >= 0) out.headingBefore.push(row);
+  }
+  const dm = /保留\s*(\d+)\s*天/.exec(String(text || ""));
+  if (dm) out.retentionDays = Number(dm[1]);
+  return out;
+}
+
+function findProject(list: ProjectItem[], id: string): ProjectItem | null {
+  for (const it of list) {
+    if (it.id === id) return it;
+    const deep = findProject(it.children || [], id);
+    if (deep) return deep;
+  }
+  return null;
+}
+
+function rebuildTree(rows: MirrorRow[]): ProjectItem[] {
+  const root: ProjectItem[] = [];
+  const stack: Array<{ indent: number; children: ProjectItem[] }> = [{ indent: -2, children: root }];
+  for (const r of rows) {
+    while (stack.length > 1 && stack[stack.length - 1].indent >= r.indent) stack.pop();
+    const item: ProjectItem = {
+      id: r.id,
+      name: "",
+      link: r.link,
+      children: [],
+      collapsed: false,
+      auto: false,
+    };
+    stack[stack.length - 1].children.push(item);
+    stack.push({ indent: r.indent, children: item.children });
+  }
+  return root;
+}
+
+/** Apply a manually edited mirror note. Only wikilinks are trusted from the md. */
+export function applyMirror(settings: BoardSettings, text: string): string[] {
+  const data = parseMirror(text);
+  const changes: string[] = [];
+  const apply = (rows: MirrorRow[], trees: ProjectItem[][]): void => {
+    for (const r of rows) {
+      if (!r.link) continue;
+      for (const tree of trees) {
+        const hit = findProject(tree, r.id);
+        if (hit && hit.link !== r.link) {
+          hit.link = r.link;
+          changes.push(r.id + ": " + r.link);
+          break;
+        }
+      }
+    }
+  };
+  apply(data.current, [settings.projects]);
+  apply(data.archived, getArchived(settings));
+  apply(data.deleted, getDeleted(settings).map((d) => [d.item]));
+  // The pre-expansion snapshot is a backup: restore it only when absent.
+  if (!settings.headingBefore && data.headingBefore.length) {
+    settings.headingBefore = rebuildTree(data.headingBefore);
+    changes.push("标题拆分前状态已恢复");
+  }
+  if (data.retentionDays !== settings.deletedRetentionDays) {
+    settings.deletedRetentionDays = data.retentionDays;
+    changes.push("保留天数 " + data.retentionDays);
+  }
+  return changes;
+}

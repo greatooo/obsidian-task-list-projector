@@ -1,8 +1,7 @@
 /**
- * Build Task List Projector from TypeScript into an Obsidian plugin folder.
- * Usage: node build.js                          (outputs to ./task-list-projector)
- *        TASKLIST_OUT=<dir> node build.js       (e.g. your vault's .obsidian/plugins/task-list-projector)
- * Needs esbuild resolvable from this directory or via ESBUILD_PATH.
+ * Build TaskList (task-list-projector) into the Obsidian plugins folder.
+ * Usage: node build.js                         (defaults to ./task-list-projector/)
+ *        TASKLIST_OUT=<dir> node build.js
  */
 const fs = require("fs");
 const path = require("path");
@@ -10,6 +9,7 @@ const path = require("path");
 function loadEsbuild() {
   const candidates = [
     "esbuild",
+    path.join(__dirname, "node_modules", "esbuild"),
     process.env.ESBUILD_PATH,
   ].filter(Boolean);
   for (const c of candidates) {
@@ -70,6 +70,23 @@ esbuild.buildSync({
   target: "es2018",
   charset: "utf8",
 });
+
+// Pure model / mirror bundles for the Node-side regression tests.
+for (const [entry, outfile] of [
+  ["model.ts", ".model-test-bundle.cjs"],
+  ["mirror.ts", ".mirror-test-bundle.cjs"],
+]) {
+  esbuild.buildSync({
+    absWorkingDir: SRC,
+    entryPoints: [path.join(SRC, entry)],
+    outfile: path.join(SRC, outfile),
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    target: "es2018",
+    charset: "utf8",
+  });
+}
 
 const size = fs.statSync(path.join(OUT, "main.js")).size;
 console.log("BUILD OK -> " + OUT);

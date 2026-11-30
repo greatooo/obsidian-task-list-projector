@@ -1218,6 +1218,128 @@ export function resolveInherited(
  * `from` must match exactly; `to` replaces it (preserving the colon style of
  * the original line). Does not touch unrelated lines.
  */
+// ================================================================== //
+// 0.0.9 — multiple links / heading tree / cascade completion
+// ================================================================== //
+
+/** Extract every `[[...]]` wikilink (alias stripped), in written order. */
+export function parseLinks(text: string): string[] {
+  const out: string[] = [];
+  const re = /\[\[([^\]]+)\]\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(String(text ?? ""))) !== null) {
+    const inner = m[1].split("|")[0].trim();
+    if (inner) out.push("[[" + inner + "]]");
+  }
+  return out;
+}
+
+export interface HeadingNode {
+  title: string;
+  level: number;
+  line: number;
+  link: string;
+  children: HeadingNode[];
+}
+
+/** Markdown heading hierarchy of a note (frontmatter and fences skipped). */
+export function headingTree(text: string, noteName: string): HeadingNode[] {
+  const lines = String(text ?? "").split(/\r?\n/);
+  const roots: HeadingNode[] = [];
+  const stack: HeadingNode[] = [];
+  const nm = String(noteName ?? "").trim();
+  let fence: string | null = null;
+  for (let i = frontmatterLineCount(lines); i < lines.length; i += 1) {
+    const line = lines[i];
+    const f = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (f) {
+      const mark = f[1][0];
+      if (fence === null) fence = mark;
+      else if (fence === mark) fence = null;
+      continue;
+    }
+    if (fence !== null) continue;
+    const hm = /^(#{1,6})\s+(.+)$/.exec(line);
+    if (!hm) continue;
+    const level = hm[1].length;
+    const title = headingName(hm[2]);
+    if (!title) continue;
+    const node: HeadingNode = {
+      title,
+      level,
+      line: i,
+      link: nm ? "[[" + nm + "#" + title + "]]" : "[[#" + title + "]]",
+      children: [],
+    };
+    while (stack.length && stack[stack.length - 1].level >= level) stack.pop();
+    if (stack.length) stack[stack.length - 1].children.push(node);
+    else roots.push(node);
+    stack.push(node);
+  }
+  return roots;
+}
+
+/**
+ * 0.0.9 patch: drop markdown headings that contain no checklist task anywhere
+ * in their own section (including nested headings). A heading whose direct
+ * body has no tasks but whose children do is KEPT as a structural parent, so
+ * the task hierarchy is not broken.
+ */
+export function pruneEmptyHeadings(text: string, nodes: HeadingNode[]): HeadingNode[] {
+  const lines = String(text ?? "").split(/\r?\n/);
+  const taskLine = /^\s*[-*+]\s+\[[ xX\/\-?>!]\]/;
+  const nextHeading = (idx: number): number => {
+    for (let j = idx + 1; j < lines.length; j += 1) {
+      if (/^#{1,6}\s+/.test(lines[j])) return j;
+    }
+    return lines.length;
+  };
+  const walk = (list: HeadingNode[]): HeadingNode[] => {
+    const out: HeadingNode[] = [];
+    for (const n of list) {
+      const children = walk(n.children || []);
+      const end = n.children && n.children.length ? n.children[0].line : nextHeading(n.line);
+      let direct = false;
+      for (let j = n.line + 1; j < end; j += 1) {
+        if (taskLine.test(lines[j])) { direct = true; break; }
+      }
+      if (direct || children.length) out.push({ ...n, children });
+    }
+    return out;
+  };
+  return walk(nodes || []);
+}
+
+/**
+ * Compact a dotted path for display: <=3 segments intact; >3 segments show
+ * the FIRST TWO levels, "..." for the skipped middle, then the LAST level.
+ * Example: 5.1.1.1 -> 5.1...1  (user rule; 9go itself keeps first + last two).
+ */
+export function compactNumber(full: string): string {
+  const parts = String(full || "").split(".").filter(Boolean);
+  if (!parts.length) return "";
+  if (parts.length <= 3) return parts.join(".");
+  return parts[0] + "." + parts[1] + "..." + parts[parts.length - 1];
+}
+
+/** A node that can participate in upward completion propagation. */
+export interface DoneNode {
+  done: boolean;
+  children: DoneNode[];
+}
+
+/**
+ * Upward rule: a parent is done iff ALL of its children are done.
+ * `ancestors` must be ordered root-first; walked bottom-up so one change can
+ * cascade through several levels.
+ */
+export function refreshAncestors(ancestors: DoneNode[]): void {
+  for (let i = ancestors.length - 1; i >= 0; i -= 1) {
+    const p = ancestors[i];
+    if (p.children.length) p.done = p.children.every((c) => c.done);
+  }
+}
+
 export function renameKeyInNotes(notes: string[], from: string, to: string): string[] {
   if (!Array.isArray(notes) || !from || !to || from === to) return (notes || []).slice();
   return notes.map((raw) => {
