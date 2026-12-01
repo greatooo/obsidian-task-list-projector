@@ -21,13 +21,19 @@ export type EmptyTaskMode = "include" | "exclude";
 /** A task pinned into the summary list (may also stay in its original project). */
 export interface PinnedRef {
   id: string;
-  /** Original project id (where the task really lives). */
+  /** Original project id (where the task / subproject really lives). */
   projectId: string;
-  /** 0-based line in the source note. */
+  /** 0-based line in the source note; -1 for a pinned project. */
   line: number;
-  /** Fallback text if the line moved. */
+  /** Fallback text if the line moved / project display name. */
   text: string;
+  /** 0.1.6: "task" (default, legacy) or "project" (whole subproject). */
+  kind?: "task" | "project";
 }
+
+/** 0.1.4: default progress-bar colours: rgb(107,189,179) / rgb(253,119,242). */
+export const DEFAULT_BAR_DONE = "#6BBDB3";
+export const DEFAULT_BAR_TODO = "#FD77F2";
 
 export interface BoardSettings {
   projects: ProjectItem[];
@@ -55,6 +61,17 @@ export interface BoardSettings {
   syncNotePath?: string;
   /** 0.1.0: last successful mirror write (epoch ms). */
   syncAt?: number;
+  /** 0.1.5: automatic mirror backup on/off. Default true (keeps legacy behaviour). */
+  syncEnabled?: boolean;
+  /** 0.1.5: backup interval in minutes (user typed). Default 30; clamped to >= 1. */
+  syncMinutes?: number;
+  /** 0.1.6: opening one project's tasks closes every other open panel. Default false. */
+  exclusiveExpand?: boolean;
+  /** 0.1.8: ON hides the parent's merged task pane (only sub-projects show). Default false. */
+  noAggregateChildren?: boolean;
+  /** 0.1.4: progress-bar colours from the settings colour pickers. */
+  barColorDone?: string;
+  barColorTodo?: string;
 }
 
 /** A deleted project kept in the trash with the time of deletion. */
@@ -94,6 +111,57 @@ export function makeSettings(): BoardSettings {
     syncNote: "Task List Projector设置同步",
     syncNotePath: "",
     syncAt: 0,
+    syncEnabled: true,
+    syncMinutes: 30,
+    exclusiveExpand: false,
+    noAggregateChildren: false,
+    barColorDone: DEFAULT_BAR_DONE,
+    barColorTodo: DEFAULT_BAR_TODO,
+  };
+}
+
+/** Parse #rgb / #rrggbb / rgb(r,g,b) into clamped 0-255 channels. */
+export function parseBarRgb(raw: unknown): [number, number, number] | null {
+  const s = String(raw == null ? "" : raw).trim().toLowerCase();
+  const hex = /^#([0-9a-f]{3,8})$/.exec(s);
+  if (hex) {
+    let h = hex[1];
+    if (h.length === 3 || h.length === 4) h = h.split("").map((c) => c + c).join("");
+    if (h.length >= 6) {
+      return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+    }
+  }
+  const rgb = /^rgba?\(\s*(\d{1,3})\s*[, ]\s*(\d{1,3})\s*[, ]\s*(\d{1,3})/i.exec(s);
+  if (rgb) {
+    const v = [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])];
+    if (v.every((n) => n >= 0 && n <= 255)) return v as [number, number, number];
+  }
+  return null;
+}
+
+/** Normalise any picker value to an uppercase #RRGGBB string. */
+export function normalizeBarColor(raw: unknown, fallback: string): string {
+  const v = parseBarRgb(raw);
+  return v ? "#" + v.map((n) => n.toString(16).padStart(2, "0")).join("").toUpperCase() : fallback;
+}
+
+export function getBarColorDone(s: BoardSettings): string {
+  return normalizeBarColor(s.barColorDone, DEFAULT_BAR_DONE);
+}
+
+export function getBarColorTodo(s: BoardSettings): string {
+  return normalizeBarColor(s.barColorTodo, DEFAULT_BAR_TODO);
+}
+
+/** CMK tonal hatch: 58% base + 42% white (light), 80% base + 20% black (dark). */
+export function barTones(hex: string): { base: string; light: string; dark: string } {
+  const rgb = parseBarRgb(hex) || parseBarRgb(DEFAULT_BAR_DONE) || [107, 189, 179];
+  const toHex = (v: number[]): string => "#" + v.map((n) =>
+    Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0")).join("").toUpperCase();
+  return {
+    base: toHex(rgb),
+    light: toHex(rgb.map((c) => c * 0.58 + 255 * 0.42)),
+    dark: toHex(rgb.map((c) => c * 0.8)),
   };
 }
 
@@ -111,6 +179,16 @@ export function getExpandHeadings(s: BoardSettings): boolean {
 
 export function getPinned(s: BoardSettings): PinnedRef[] {
   return Array.isArray(s.pinned) ? s.pinned : [];
+}
+
+/** 0.1.6: one-panel-at-a-time expansion. */
+export function getExclusiveExpand(s: BoardSettings): boolean {
+  return s.exclusiveExpand === true;
+}
+
+/** 0.1.8: hide the parent's merged pane so only sub-projects show. */
+export function getNoAggregateChildren(s: BoardSettings): boolean {
+  return s.noAggregateChildren === true;
 }
 
 let counter = 0;
@@ -295,6 +373,21 @@ export function normalizeSettings(raw: unknown): BoardSettings {
   out.syncNotePath = typeof notePath === "string" && notePath.trim() ? notePath.trim() : "";
   const at = (raw as { syncAt?: unknown }).syncAt;
   out.syncAt = typeof at === "number" && Number.isFinite(at) ? at : 0;
+  // 0.1.5: switch on by default so old data.json keeps its periodic backup;
+  // an explicitly stored false turns it off.
+  const en = (raw as { syncEnabled?: unknown }).syncEnabled;
+  out.syncEnabled = typeof en === "boolean" ? en : true;
+  const mins = (raw as { syncMinutes?: unknown }).syncMinutes;
+  out.syncMinutes = typeof mins === "number" && Number.isFinite(mins) && mins >= 1
+    ? Math.floor(mins) : 30;
+  const exclusive = (raw as { exclusiveExpand?: unknown }).exclusiveExpand;
+  out.exclusiveExpand = exclusive === true;
+  // 0.1.8: semantics inverted — the old aggregateChildren flag is dropped;
+  // the new noAggregateChildren flag starts off (merged pane still shows).
+  const noAgg = (raw as { noAggregateChildren?: unknown }).noAggregateChildren;
+  out.noAggregateChildren = noAgg === true;
+  out.barColorDone = normalizeBarColor((raw as { barColorDone?: unknown }).barColorDone, DEFAULT_BAR_DONE);
+  out.barColorTodo = normalizeBarColor((raw as { barColorTodo?: unknown }).barColorTodo, DEFAULT_BAR_TODO);
   const rawPinned = (raw as { pinned?: unknown }).pinned;
   if (Array.isArray(rawPinned)) {
     const seen = new Set<string>();
@@ -302,11 +395,15 @@ export function normalizeSettings(raw: unknown): BoardSettings {
       if (!v || typeof v !== "object") continue;
       const o = v as Partial<PinnedRef>;
       const pid = typeof o.projectId === "string" ? o.projectId : "";
-      const line = typeof o.line === "number" && Number.isFinite(o.line) ? Math.max(0, Math.floor(o.line)) : -1;
-      if (!pid || line < 0) continue;
+      const kind = o.kind === "project" ? "project" : "task";
+      const rawLine = typeof o.line === "number" && Number.isFinite(o.line) ? Math.floor(o.line) : -1;
+      const line = kind === "project" ? -1 : rawLine;
+      if (!pid || (kind === "task" && line < 0)) continue;
       const id = typeof o.id === "string" && o.id && !seen.has(o.id) ? o.id : makeId();
       seen.add(id);
-      out.pinned!.push({ id, projectId: pid, line, text: typeof o.text === "string" ? o.text : "" });
+      const ref: PinnedRef = { id, projectId: pid, line, text: typeof o.text === "string" ? o.text : "" };
+      if (kind === "project") ref.kind = kind;
+      out.pinned!.push(ref);
     }
   }
   const rawOrders = (raw as { taskOrder?: unknown }).taskOrder;
@@ -350,7 +447,48 @@ export function unpinTask(settings: BoardSettings, projectId: string, line: numb
 }
 
 export function isPinned(settings: BoardSettings, projectId: string, line: number): boolean {
-  return getPinned(settings).some((p) => p.projectId === projectId && p.line === line);
+  return getPinned(settings).some((p) => p.kind !== "project" && p.projectId === projectId && p.line === line);
+}
+
+/** 0.1.6: pin a whole project / subproject into the summary list. */
+export function pinProject(settings: BoardSettings, projectId: string, text: string): boolean {
+  if (!projectId) return false;
+  if (!settings.pinned) settings.pinned = [];
+  if (settings.pinned.some((p) => p.kind === "project" && p.projectId === projectId)) return false;
+  settings.pinned.push({ id: makeId(), projectId, line: -1, text: String(text || ""), kind: "project" });
+  return true;
+}
+
+export function unpinProject(settings: BoardSettings, projectId: string): boolean {
+  if (!settings.pinned) return false;
+  const before = settings.pinned.length;
+  settings.pinned = settings.pinned.filter((p) => !(p.kind === "project" && p.projectId === projectId));
+  return settings.pinned.length !== before;
+}
+
+/** 0.1.9: remove a pinned entry by stable id (works for stale refs too). */
+export function unpinById(settings: BoardSettings, id: string): boolean {
+  if (!settings.pinned) return false;
+  const before = settings.pinned.length;
+  settings.pinned = settings.pinned.filter((p) => p.id !== id);
+  return settings.pinned.length !== before;
+}
+
+export function isProjectPinned(settings: BoardSettings, projectId: string): boolean {
+  return getPinned(settings).some((p) => p.kind === "project" && p.projectId === projectId);
+}
+
+/** Reorder pinned summary entries by their stable id (display priority only). */
+export function reorderPinned(settings: BoardSettings, fromId: string, toId: string): boolean {
+  if (!fromId || fromId === toId) return false;
+  const list = getPinned(settings);
+  const from = list.findIndex((p) => p.id === fromId);
+  const to = list.findIndex((p) => p.id === toId);
+  if (from < 0 || to < 0) return false;
+  const [moved] = list.splice(from, 1);
+  list.splice(to, 0, moved);
+  settings.pinned = list;
+  return true;
 }
 
 /** Replace only auto-generated heading children, keeping manual children. */
@@ -471,6 +609,94 @@ export function restoreDeleted(settings: BoardSettings, id: string): boolean {
 }
 
 /** Every project tree that can hold a wikilink (board, snapshot, archive, trash). */
+/**
+ * 0.1.5: a top-level project's linked notes become sibling auto children,
+ * while the parent KEEPS its own link so the row still shows aggregate
+ * progress (collectStats de-duplicates identical note+line tasks).
+ * Idempotent: an auto child with the same link is never added twice.
+ */
+export function migrateNoteChildren(settings: BoardSettings): number {
+  const re = /\[\[([^\]]+)\]\]/g;
+  let changed = 0;
+  for (const top of settings.projects) {
+    const links: string[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(String(top.link || ""))) !== null) {
+      const inner = m[1].split("|")[0].trim();
+      if (inner) links.push("[[" + inner + "]]");
+    }
+    if (!links.length) continue;
+    for (const link of links) {
+      // Treat an existing auto child pointing at the SAME note (path/name before
+      // #heading) as coverage: heading-expanded trees already represent the
+      // note, and adding a whole-note twin would duplicate every row.
+      const target = link.replace(/^\[\[/, "").replace(/\]\]$/, "").split("|")[0].split("#")[0].trim().replace(/\.md$/i, "");
+      const exists = (top.children || []).some((c) => {
+        if (!c.auto || !c.link) return false;
+        const t = c.link.replace(/^\[\[/, "").replace(/\]\]$/, "").split("|")[0].split("#")[0].trim().replace(/\.md$/i, "");
+        return t === target;
+      });
+      if (exists) continue;
+      top.children.push(newProject("", link, true));
+      changed += 1;
+    }
+  }
+  return changed;
+}
+
+/** Strip a wikilink to its path part, for rename repair. */
+function linkPath(link: string): string {
+  const m = /^\[\[([^\]]+)\]\]$/.exec(String(link || "").trim());
+  if (!m) return "";
+  const inner = m[1].split("|")[0].split("#")[0].trim();
+  return stripMd(inner);
+}
+
+/**
+ * 0.1.5: repair links by full path first, then bare basename. Returns the
+ * number of wikilinks changed. All trees (projects, pre-heading snapshot,
+ * archived and trashed) are covered.
+ */
+export function renameLinkedNotesIn(settings: BoardSettings, oldPath: string, newPath: string): number {
+  const oldFull = stripMd(oldPath);
+  const newFull = stripMd(newPath);
+  const oldBase = oldFull.split("/").pop() || oldFull;
+  const newBase = newFull.split("/").pop() || newFull;
+  if (!oldFull || !newFull || oldFull === newFull) return 0;
+  let changed = 0;
+  const rewrite = (link: string): string => {
+    const m = /^\[\[([^\]]+)\]\]$/.exec(String(link || "").trim());
+    if (!m) return link;
+    const inner = m[1];
+    const pipe = inner.indexOf("|");
+    const target = pipe >= 0 ? inner.slice(0, pipe) : inner;
+    const alias = pipe >= 0 ? inner.slice(pipe) : "";
+    const hash = target.indexOf("#");
+    const part = hash >= 0 ? target.slice(0, hash) : target;
+    const rest = hash >= 0 ? target.slice(hash) : "";
+    const plain = stripMd(part.trim());
+    let next = "";
+    if (plain === oldFull || plain.startsWith(oldFull + "/")) {
+      next = newFull + plain.slice(oldFull.length);
+    } else if (plain === oldBase && newBase !== oldBase) {
+      next = newBase;
+    } else {
+      return link;
+    }
+    changed += 1;
+    return "[[" + next + rest + alias + "]]";
+  };
+  const walk = (list: ProjectItem[]): void => {
+    for (const it of list) {
+      if (it.link) it.link = rewrite(it.link);
+      walk(it.children || []);
+    }
+  };
+  for (const tree of allProjectTrees(settings)) walk(tree);
+  // Pinned refs carry no wikilink, but keep their fallback text in sync.
+  return changed;
+}
+
 export function allProjectTrees(settings: BoardSettings): ProjectItem[][] {
   const out: ProjectItem[][] = [settings.projects];
   if (settings.headingBefore) out.push(settings.headingBefore);

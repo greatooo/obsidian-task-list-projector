@@ -1311,6 +1311,41 @@ export function pruneEmptyHeadings(text: string, nodes: HeadingNode[]): HeadingN
 }
 
 /**
+ * 0.1.8: sub-project derivation — only headings whose OWN section (between
+ * this heading and the next heading of any level) contains a checklist task
+ * become sub-projects. Headings with no direct tasks are SKIPPED and their
+ * derived descendants are lifted one chain up, e.g.
+ *   `# 一级` (no tasks) -> `## 二级` (tasks)  => sub-projects start at 二级;
+ *   `### 三级` (no tasks) -> `#### 四级` (tasks) => chain 二级 -> 四级.
+ * A heading that itself has direct tasks is kept WITH its derived children.
+ */
+export function taskHeadingTree(text: string, noteName: string): HeadingNode[] {
+  const lines = String(text ?? "").split(/\r?\n/);
+  const taskLine = /^\s*[-*+]\s+\[[ xX\/\-?>!]\]/;
+  const nextHeading = (idx: number): number => {
+    for (let j = idx + 1; j < lines.length; j += 1) {
+      if (/^#{1,6}\s+/.test(lines[j])) return j;
+    }
+    return lines.length;
+  };
+  const walk = (nodes: HeadingNode[]): HeadingNode[] => {
+    const out: HeadingNode[] = [];
+    for (const n of nodes) {
+      const kids = walk(n.children || []);
+      const end = nextHeading(n.line);
+      let direct = false;
+      for (let j = n.line + 1; j < end; j += 1) {
+        if (taskLine.test(lines[j])) { direct = true; break; }
+      }
+      if (direct) out.push({ ...n, children: kids });
+      else out.push(...kids); // taskless level: lift the derived chain up
+    }
+    return out;
+  };
+  return walk(headingTree(text, noteName));
+}
+
+/**
  * Compact a dotted path for display: <=3 segments intact; >3 segments show
  * the FIRST TWO levels, "..." for the skipped middle, then the LAST level.
  * Example: 5.1.1.1 -> 5.1...1  (user rule; 9go itself keeps first + last two).

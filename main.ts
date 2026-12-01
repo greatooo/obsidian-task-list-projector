@@ -29,9 +29,9 @@ import {
   parseLink,
   parseLinks,
   parseOutline,
-  pruneEmptyHeadings,
   refreshAncestors,
   resolveRange,
+  taskHeadingTree,
   tasksInBlock,
   tasksInRange,
 } from "./core";
@@ -48,20 +48,32 @@ import {
   getArchived,
   getDeleted,
   getEmptyTaskMode,
+  getNoAggregateChildren,
+  getExclusiveExpand,
   getExpandHeadings,
   getPinned,
   getSortDoneLast,
   getTaskOrder,
   isPinned,
+  isProjectPinned,
   makeSettings,
+  migrateNoteChildren,
+  DEFAULT_BAR_DONE,
+  DEFAULT_BAR_TODO,
+  barTones,
+  getBarColorDone,
+  getBarColorTodo,
+  normalizeBarColor,
   normalizeNoteName,
   newProject,
   normalizeSettings,
+  pinProject,
   pinTask,
   pruneDeleted,
   removeProject,
   renameLinkedNotes,
   reorder,
+  reorderPinned,
   restoreArchived,
   restoreBeforeHeadings,
   restoreDeleted,
@@ -71,13 +83,25 @@ import {
   snapshotBeforeHeadings,
   toggleCollapsed,
   trashProject,
+  unpinById,
+  unpinProject,
   unpinTask,
   updateProject,
 } from "./model";
-import { DEFAULT_SYNC_NOTE, applyMirror, preserveFrontmatter, serializeMirror } from "./mirror";
+import { DEFAULT_SYNC_NOTE, preserveFrontmatter, serializeMirror } from "./mirror";
 
 const VIEW_TYPE = "tasklist-projector-view";
 const CACHE_MS = 30_000;
+/** Body element for the always-visible floating button. */
+function docBody(): HTMLElement {
+  return (globalThis as unknown as { document: Document }).document.body as HTMLElement;
+}
+
+/** Attribute lookup without CSS.escape (not available in every WebView). */
+function byData(root: ParentNode, selector: string, key: string, value: string | number): HTMLElement | null {
+  const list = Array.from(root.querySelectorAll(selector)) as HTMLElement[];
+  return list.find((el) => el.dataset[key] === String(value)) || null;
+}
 
 interface Doc {
   text: string;
@@ -790,11 +814,34 @@ class ProjectModal extends Modal {
 // ------------------------------------------------------------------ //
 // table view
 // ------------------------------------------------------------------ //
+/** 0.1.4: paint the progress-bar palette on a view root (no color-mix needed). */
+function applyBarColors(root: HTMLElement, settings: BoardSettings): void {
+  const done = getBarColorDone(settings);
+  const todo = getBarColorTodo(settings);
+  const d = barTones(done);
+  const t = barTones(todo);
+  root.style.setProperty("--tlb-done", done);
+  root.style.setProperty("--tlb-todo", todo);
+  root.style.setProperty("--tlb-done-lt", d.light);
+  root.style.setProperty("--tlb-done-dk", d.dark);
+  root.style.setProperty("--tlb-todo-lt", t.light);
+  root.style.setProperty("--tlb-todo-dk", t.dark);
+}
+
 class BoardView extends ItemView {
   private previews = new Map<string, PreviewData>();
   /** 0.1.2: done/total for the whole project subtree, keyed by project id. */
   private stats = new Map<string, { done: number; total: number }>();
   private expanded = new Set<string>();
+  /** 0.1.6: keep the current search query across re-renders. */
+  private searchText = "";
+  /** 0.1.7: current page of the (top-anchored, 5-per-page) search results. */
+  private searchPage = 0;
+  /** 0.1.7: last computed hits, reused when the user flips pages. */
+  private searchHits: Array<{
+    kind: "project" | "task"; label: string; detail: string;
+    projectId: string; line: number; task: PreviewTask | null;
+  }> = [];
   /** Newly inserted empty line: keep it visible and open its editor once. */
   private pendingEdit: { id: string; line: number } | null = null;
   constructor(leaf: WorkspaceLeaf, private plugin: TaskListPlugin) {
@@ -886,6 +933,7 @@ class BoardView extends ItemView {
     const el = this.contentEl;
     el.empty();
     el.addClass("tlb-view");
+    applyBarColors(el, this.plugin.settings);
 
     const bar = el.createDiv({ cls: "tlb-toolbar" });
     const add = bar.createEl("button", { cls: "tlb-btn", text: "＋ 添加项目" });
@@ -911,7 +959,31 @@ class BoardView extends ItemView {
       }
     };
     const total = countAll(this.plugin.settings);
-    bar.createEl("span", { cls: "tlb-count", text: "共 " + total + " 项" });
+    const totalLabel = bar.createEl("span", { cls: "tlb-count", text: "共 " + total + " 项" });
+    totalLabel.title = "项目树中的项目/子项目总数（不是搜索结果数；搜索结果条显示在工具栏下方，删除关键词后即隐藏）";
+    // 0.1.7: desktop toolbar collapse button (same action as the floating one
+    // and the registered command), so it is always reachable while browsing.
+    const fold = bar.createEl("button", { cls: "tlb-btn tlb-fold-btn", text: "⇱ 折叠全部" });
+    fold.title = "一键折叠全部项目和任务（可绑定快捷键：折叠/展开全部项目和任务）";
+    fold.onclick = () => void this.plugin.toggleAllPanels();
+    // 0.1.6: whole-board search (project name / note / task text / note lines).
+    const search = bar.createEl("input", { cls: "tlb-search", type: "search" });
+    search.placeholder = "搜索项目 / 任务 / 备注关键词";
+    search.title = "搜索整个项目清单：项目名、关联笔记、任务文本与备注行；点结果定位跳转";
+    search.value = this.searchText;
+    const onSearchInput = (): void => {
+      this.searchText = search.value || "";
+      this.searchPage = 0;
+      void this.runSearch(this.searchText);
+    };
+    search.oninput = onSearchInput;
+    // 0.1.7: the native "x" on type=search fires `search` (and sometimes not
+    // `input`) — handle both so clearing the keyword hides the result strip.
+    search.onsearch = onSearchInput;
+
+    // 0.1.7: results strip sits directly UNDER the toolbar, above the table.
+    const searchResults = el.createDiv({ cls: "tlb-search-results" });
+    if (!this.searchText.trim()) searchResults.addClass("tlb-search-hidden");
 
     const table = el.createEl("table", { cls: "tlb-table" });
     const thead = table.createEl("thead");
@@ -947,6 +1019,8 @@ class BoardView extends ItemView {
           const tg = numBox.createEl("button", { cls: "tlb-toggle", text: item.collapsed ? "▸" : "▾" });
           tg.onclick = async (e: MouseEvent) => {
             e.stopPropagation();
+            // 0.1.9: expanding via the toggle also honours exclusive expand.
+            if (item.collapsed) this.collapsePreviousExpand(item.id);
             toggleCollapsed(this.plugin.settings, item.id);
             await this.plugin.save();
             await this.render();
@@ -972,6 +1046,18 @@ class BoardView extends ItemView {
         const ops = nameTd.createSpan({ cls: "tlb-row-ops" });
         const addChild = ops.createEl("button", { cls: "tlb-op", text: "＋子项", title: "添加子项目" });
         addChild.onclick = (e: MouseEvent) => { e.stopPropagation(); this.editProject(null, item.id); };
+        const pinnedProject = isProjectPinned(this.plugin.settings, item.id);
+        const pinProjectBtn = ops.createEl("button", {
+          cls: "tlb-op", text: pinnedProject ? "★" : "☆",
+          title: pinnedProject ? "从置顶汇总移除该子项目" : "把该子项目加入置顶汇总",
+        });
+        pinProjectBtn.onclick = async (e: MouseEvent) => {
+          e.stopPropagation();
+          if (pinnedProject) unpinProject(this.plugin.settings, item.id);
+          else pinProject(this.plugin.settings, item.id, displayName(item));
+          await this.plugin.save();
+          await this.render();
+        };
         const edit = ops.createEl("button", { cls: "tlb-op", text: "✎", title: "编辑" });
         edit.onclick = (e: MouseEvent) => { e.stopPropagation(); this.editProject(item.id, parentId); };
         const del = ops.createEl("button", { cls: "tlb-op tlb-op-danger", text: "×", title: "删除（移入已删除项目）" });
@@ -989,6 +1075,17 @@ class BoardView extends ItemView {
           const menu = new Menu(this.app);
           menu.addItem((mi) => mi.setTitle("存档该项目").setIcon("archive")
             .onClick(() => void this.archiveProject(item.id)));
+          const isPinnedProject = isProjectPinned(this.plugin.settings, item.id);
+          menu.addItem((mi) => mi.setTitle(isPinnedProject ? "取消置顶（移出汇总）" : "置顶该子项目到汇总")
+            .setIcon(isPinnedProject ? "x" : "pin")
+            .onClick(() => {
+              if (isPinnedProject) unpinProject(this.plugin.settings, item.id);
+              else pinProject(this.plugin.settings, item.id, displayName(item));
+              void this.plugin.save().then(() => this.render());
+            }));
+          // 0.1.9: collapse everything from any row's context menu.
+          menu.addItem((mi) => mi.setTitle("折叠全部项目和任务").setIcon("chevrons-down-up")
+            .onClick(() => void this.plugin.toggleAllPanels()));
           menu.showAtMouseEvent(e);
         };
 
@@ -998,17 +1095,46 @@ class BoardView extends ItemView {
         const value = pct(stat.done, stat.total);
         const isOpen = this.expanded.has(item.id);
 
-        const countTd = row.createEl("td", { cls: "tlb-c-count tlb-clickable", text: stat.done + "/" + stat.total });
-        countTd.title = "点击展开任务";
-        countTd.onclick = (e: MouseEvent) => { e.stopPropagation(); this.toggleExpand(item.id); };
-        const barTd = row.createEl("td", { cls: "tlb-c-bar tlb-clickable" });
-        barTd.title = "点击展开任务";
-        barTd.onclick = (e: MouseEvent) => { e.stopPropagation(); this.toggleExpand(item.id); };
-        const capsule = barTd.createDiv({ cls: "tlb-capsule" });
-        const track = capsule.createDiv({ cls: "tlb-track" });
-        track.createDiv({ cls: "tlb-seg tlb-done" }).style.width = value + "%";
-        track.createDiv({ cls: "tlb-seg tlb-todo" }).style.width = (100 - value) + "%";
-        barTd.createEl("span", { cls: "tlb-pct", text: value + "%" });
+        // 0.1.5 / 0.1.8: a top-level project without a linked note is a pure
+        // group — but once its sub-projects contribute tasks it MUST show the
+        // aggregated done/total (collectStats already merges every descendant).
+        // The "—" placeholder only stays when the whole subtree has no task.
+        const groupOnly = depth === 0 && !item.link && stat.total === 0;
+        const countTd = row.createEl("td", {
+          cls: groupOnly ? "tlb-c-count" : "tlb-c-count tlb-clickable",
+          text: groupOnly ? "—" : stat.done + "/" + stat.total,
+        });
+        // 0.1.9: stats/bar click unfolds the NEXT LEVEL of a collapsed parent
+        // (same as the toggle); leaf rows and unfolded parents open the pane.
+        const expandFromStats = (e: MouseEvent): void => {
+          e.stopPropagation();
+          if (item.children.length && item.collapsed) {
+            this.collapsePreviousExpand(item.id);
+            toggleCollapsed(this.plugin.settings, item.id);
+            void this.plugin.save().then(() => this.render());
+          } else {
+            this.toggleExpand(item.id);
+          }
+        };
+        const statsTitle = item.children.length
+          ? (item.collapsed ? "点击展开下一级子项目" : "点击展开任务清单")
+          : "点击展开任务";
+        if (!groupOnly) {
+          countTd.title = statsTitle;
+          countTd.onclick = expandFromStats;
+        }
+        const barTd = row.createEl("td", { cls: groupOnly ? "tlb-c-bar" : "tlb-c-bar tlb-clickable" });
+        if (groupOnly) {
+          barTd.createEl("span", { cls: "tlb-pct", text: "—" });
+        } else {
+          barTd.title = statsTitle;
+          barTd.onclick = expandFromStats;
+          const capsule = barTd.createDiv({ cls: "tlb-capsule" });
+          const track = capsule.createDiv({ cls: "tlb-track" });
+          track.createDiv({ cls: "tlb-seg tlb-done" }).style.width = value + "%";
+          track.createDiv({ cls: "tlb-seg tlb-todo" }).style.width = (100 - value) + "%";
+          barTd.createEl("span", { cls: "tlb-pct", text: value + "%" });
+        }
 
         // drag & drop reorder within the same level (mouse + touch)
         const dropProject = async (from: string, to: string): Promise<void> => {
@@ -1036,7 +1162,20 @@ class BoardView extends ItemView {
         attachTouchDrag(rowGrip, row, "tr.tlb-row", "tlb-drop-target", () => item.id,
           (node) => (node as HTMLElement).dataset.id || "", dropProject);
 
-        if (isOpen) this.drawPreview(tbody, item.id, pv);
+        if (isOpen) {
+          // 0.1.8: with「父级不汇总全部子任务」on, a parent WITH children draws
+          // no merged pane at all — only its sub-project rows below (each one
+          // expands into its own task list). A childless parent keeps its pane.
+          const hideMerged = getNoAggregateChildren(this.plugin.settings) && item.children.length > 0;
+          if (!hideMerged) {
+            if (item.children.length) {
+              const sources = await this.collectAggregateSources(item);
+              this.drawPreview(tbody, item.id, pv, sources);
+            } else {
+              this.drawPreview(tbody, item.id, pv);
+            }
+          }
+        }
         if (!item.collapsed && item.children.length) await draw(item.children, depth + 1, num);
       }
     };
@@ -1050,27 +1189,212 @@ class BoardView extends ItemView {
     }
     // A pending new-line edit is consumed by drawPreview; drop any stale one.
     this.pendingEdit = null;
+    if (this.searchText.trim()) void this.runSearch(this.searchText);
   }
 
-  /** 0.0.9: draw the pinned summary row (top of whole list). */
+  /**
+   * 0.1.6: search the whole board. Matches project names, linked notes, task
+   * text and the indented note lines under each task. Results are display-only
+   * and jump to the board row (plus an optional jump to the source note line).
+   */
+  private async runSearch(query: string): Promise<void> {
+    const box = this.contentEl.querySelector(".tlb-search-results") as HTMLElement | null;
+    if (!box) return;
+    box.empty();
+    const q = String(query || "").trim().toLowerCase();
+    // 0.1.7: clearing the keyword (typing or the native "x") hides the whole strip.
+    if (!q) {
+      box.addClass("tlb-search-hidden");
+      this.searchPage = 0;
+      this.searchHits = [];
+      return;
+    }
+    const hits: Array<{
+      kind: "project" | "task"; label: string; detail: string;
+      projectId: string; line: number; task: PreviewTask | null;
+    }> = [];
+    const walk = async (list: ProjectItem[]): Promise<void> => {
+      for (const item of list) {
+        const name = displayName(item);
+        const noteText = (item.link || "").replace(/\[\[|\]\]/g, "");
+        if ((name + " " + noteText).toLowerCase().includes(q)) {
+          hits.push({ kind: "project", label: name || "手工行", detail: noteText || "无关联笔记", projectId: item.id, line: -1, task: null });
+        }
+        const pv = await this.previewFor(item);
+        if (pv.file) {
+          const flat: FlatTask[] = [];
+          flattenTasks(pv.tasks, "", flat);
+          for (const f of flat) {
+            const notes = (f.task.notes || []).join(" ");
+            const hay = (f.task.text + " " + notes + " " + pv.file.basename).toLowerCase();
+            if (hay.includes(q)) {
+              hits.push({
+                kind: "task",
+                label: f.task.text || "（空清单项）",
+                detail: name + " · 第 " + (f.task.line + 1) + " 行" + (notes ? " · 备注：" + notes.slice(0, 40) : ""),
+                projectId: item.id,
+                line: f.task.line,
+                task: f.task,
+              });
+            }
+          }
+        }
+        await walk(item.children || []);
+      }
+    };
+    await walk(this.plugin.settings.projects);
+    this.searchHits = hits;
+    if (!hits.length) {
+      box.removeClass("tlb-search-hidden");
+      box.createDiv({ cls: "tlb-hint", text: "没有匹配项：" + query });
+      return;
+    }
+    this.renderSearchPage(box, query);
+  }
+
+  /** 0.1.7: paint one page (5 hits) plus pager. Does not re-render the board. */
+  private renderSearchPage(box: HTMLElement, query: string): void {
+    box.empty();
+    box.removeClass("tlb-search-hidden");
+    const hits = this.searchHits;
+    const per = 5;
+    const pages = Math.max(1, Math.ceil(hits.length / per));
+    this.searchPage = Math.min(Math.max(0, this.searchPage), pages - 1);
+    const from = this.searchPage * per;
+    const slice = hits.slice(from, from + per);
+    const head = box.createDiv({ cls: "tlb-search-head" });
+    head.createSpan({ text: "找到 " + hits.length + " 项 · 第 " + (this.searchPage + 1) + "/" + pages + " 页" });
+    const pager = head.createSpan({ cls: "tlb-search-pager" });
+    const prev = pager.createEl("button", { cls: "tlb-op", text: "← 上一页" });
+    prev.disabled = this.searchPage <= 0;
+    prev.onclick = () => { this.searchPage -= 1; this.renderSearchPage(box, query); };
+    const next = pager.createEl("button", { cls: "tlb-op", text: "下一页 →" });
+    next.disabled = this.searchPage >= pages - 1;
+    next.onclick = () => { this.searchPage += 1; this.renderSearchPage(box, query); };
+    head.title = query;
+    for (const hit of slice) {
+      const row = box.createDiv({ cls: "tlb-search-hit" });
+      const btn = row.createEl("button", { cls: "tlb-search-jump", text: (hit.kind === "project" ? "◈ " : "☑ ") + hit.label });
+      btn.title = "点击定位到看板位置：" + hit.detail;
+      btn.onclick = () => {
+        if (hit.kind === "project") void this.focusProject(hit.projectId);
+        else void this.focusTask(hit.projectId, hit.line);
+      };
+      row.createSpan({ cls: "tlb-hint", text: hit.detail });
+      if (hit.kind === "task" && hit.task) {
+        const pv = this.previews.get(hit.projectId);
+        if (pv) {
+          const src = row.createEl("button", { cls: "tlb-op", text: "↗源笔记", title: "打开源笔记并定位该任务行" });
+          src.onclick = () => void this.jumpToTask(pv, hit.task as PreviewTask);
+        }
+      }
+    }
+  }
+
+  /** Expand ancestors and scroll to a project row without losing the search box. */
+  private async focusProject(id: string): Promise<void> {
+    const changed = this.expandAncestors(id);
+    if (changed) await this.plugin.save();
+    await this.render();
+    const target = byData(this.contentEl, "tr.tlb-row", "id", id);
+    if (!target) { new Notice("未找到该项目行"); return; }
+    target.addClass("tlb-task-flash");
+    if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" });
+    this.flashOff(target);
+  }
+
+  /** Expand the owner project, then scroll+flash its exact task row. */
+  private async focusTask(id: string, line: number): Promise<void> {
+    const changed = this.expandAncestors(id);
+    this.openPreview(id);
+    if (changed) await this.plugin.save();
+    await this.render();
+    const target = byData(this.contentEl, '.tlb-task-row[data-project="' + id + '"]', "line", line);
+    if (!target) { new Notice("已展开项目；该任务行可能已被移动或删除"); return; }
+    target.addClass("tlb-task-flash");
+    if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" });
+    this.flashOff(target);
+  }
+
+  private flashOff(target: HTMLElement): void {
+    const doc = target.ownerDocument;
+    const win = doc.defaultView as (Window & { setTimeout?: (fn: () => void, ms: number) => number }) | null;
+    if (win && typeof win.setTimeout === "function") {
+      win.setTimeout(() => target.removeClass("tlb-task-flash"), 1800);
+    }
+  }
+
+  /** Make every ancestor of `id` visible; returns true if anything changed. */
+  private expandAncestors(id: string): boolean {
+    let changed = false;
+    let parent = findParentId(this.plugin.settings, id);
+    const guard = new Set<string>();
+    while (parent && !guard.has(parent)) {
+      guard.add(parent);
+      const owner = findItem(this.plugin.settings, parent);
+      if (!owner) break;
+      if (owner.collapsed) { owner.collapsed = false; changed = true; }
+      parent = findParentId(this.plugin.settings, parent);
+    }
+    return changed;
+  }
+
+  /** 0.1.6: collapse every project and task panel in this board. */
+  collapseAll(): void {
+    this.expanded.clear();
+    const walk = (list: ProjectItem[]): void => {
+      for (const it of list) { it.collapsed = true; walk(it.children || []); }
+    };
+    walk(this.plugin.settings.projects);
+  }
+
+  /** 0.1.6: expand the whole project tree (panels stay closed). */
+  expandAll(): void {
+    const walk = (list: ProjectItem[]): void => {
+      for (const it of list) { it.collapsed = false; walk(it.children || []); }
+    };
+    walk(this.plugin.settings.projects);
+  }
+
+  hasOpenPanels(): boolean {
+    return this.expanded.size > 0;
+  }
+
+  /** 0.0.9 / 0.1.6: pinned tasks AND subprojects, reorderable by drag. */
   private async drawPinned(tbody: HTMLTableSectionElement): Promise<void> {
     const refs = getPinned(this.plugin.settings);
     if (!refs.length) return;
-    // Resolve each ref against its owner project's live preview.
-    const entries: Array<{ ref: PinnedRef; pv: PreviewData; task: PreviewTask }> = [];
+    type Entry =
+      | { ref: PinnedRef; kind: "task"; pv: PreviewData; task: PreviewTask }
+      | { ref: PinnedRef; kind: "project"; owner: ProjectItem; done: number; total: number }
+      | { ref: PinnedRef; kind: "stale"; why: string };
+    const entries: Entry[] = [];
     for (const ref of refs) {
+      if (ref.kind === "project") {
+        const owner = findItem(this.plugin.settings, ref.projectId);
+        // 0.1.9: stale pins stay visible (with an × key) instead of vanishing.
+        if (!owner) { entries.push({ ref, kind: "stale", why: "子项目已不存在" }); continue; }
+        const stat = this.stats.get(owner.id) || { done: 0, total: 0 };
+        entries.push({ ref, kind: "project", owner, done: stat.done, total: stat.total });
+        continue;
+      }
       let pv = this.previews.get(ref.projectId);
       if (!pv) {
         const owner = findItem(this.plugin.settings, ref.projectId);
-        if (!owner) continue;
+        if (!owner) { entries.push({ ref, kind: "stale", why: "原项目已删除" }); continue; }
         pv = await loadPreview(this.app, owner.link, "", getEmptyTaskMode(this.plugin.settings));
         this.previews.set(ref.projectId, pv);
       }
       const hit = locateTask(pv.tasks, ref.line);
-      if (hit) entries.push({ ref, pv, task: (hit.arr[hit.idx] as PreviewTask) });
+      if (hit) entries.push({ ref, kind: "task", pv, task: (hit.arr[hit.idx] as PreviewTask) });
+      else entries.push({ ref, kind: "stale", why: "任务行已不存在" });
     }
     let done = 0;
-    for (const e of entries) if (e.task.done) done += 1;
+    let total = 0;
+    for (const e of entries) {
+      if (e.kind === "task") { total += 1; if (e.task.done) done += 1; }
+      else if (e.kind === "project") { total += e.total; done += e.done; }
+    }
     const row = tbody.createEl("tr", { cls: "tlb-row tlb-pinned-row" });
     row.dataset.id = "__pinned__";
     const numTd = row.createEl("td", { cls: "tlb-c-num" });
@@ -1079,9 +1403,9 @@ class BoardView extends ItemView {
     box.createEl("span", { cls: "tlb-num", text: "★" });
     const nameTd = row.createEl("td", { cls: "tlb-c-name" });
     nameTd.createEl("span", { cls: "tlb-name", text: "置顶汇总" });
-    nameTd.createEl("span", { cls: "tlb-hint", text: "（Ctrl+点击任务跳回原项目）" });
-    const stat = done + "/" + entries.length;
-    const value = pct(done, entries.length);
+    nameTd.createEl("span", { cls: "tlb-hint", text: "（拖动 ⠿ 调整优先级；Ctrl+点击任务跳回原项目）" });
+    const stat = done + "/" + total;
+    const value = pct(done, total);
     const countTd = row.createEl("td", { cls: "tlb-c-count tlb-clickable", text: stat });
     countTd.onclick = () => this.toggleExpand("__pinned__");
     const barTd = row.createEl("td", { cls: "tlb-c-bar tlb-clickable" });
@@ -1100,23 +1424,79 @@ class BoardView extends ItemView {
       listEl.createDiv({ cls: "tlb-hint", text: "置顶项已失效（原任务或项目已删除）。" });
       return;
     }
+    const dropPinned = async (from: string, to: string): Promise<void> => {
+      if (!from || from === to) return;
+      if (reorderPinned(this.plugin.settings, from, to)) {
+        await this.plugin.save();
+        await this.render();
+      }
+    };
     for (const e of entries) {
       const line = listEl.createDiv({ cls: "tlb-task-row tlb-pinned-task" });
-      line.dataset.line = String(e.task.line);
-      const cb = line.createEl("input", { type: "checkbox" });
-      cb.checked = e.task.done;
-      cb.onclick = async (ev: MouseEvent) => {
-        ev.stopPropagation();
-        await toggleTask(this.app, e.pv, e.task, cb.checked);
-        await this.render();
+      line.dataset.line = String(e.ref.line);
+      const grip = line.createEl("span", { cls: "tlb-grip tlb-task-grip", text: "⠿" });
+      grip.title = "拖动调整置顶优先级（不改原任务/项目位置）";
+      line.setAttribute("draggable", "true");
+      line.ondragstart = (ev: DragEvent) => {
+        if (touchDragActive) { if (typeof ev.preventDefault === "function") ev.preventDefault(); return; }
+        if (ev.dataTransfer) ev.dataTransfer.setData("text/plain", e.ref.id);
+        line.addClass("tlb-task-dragging");
       };
-      line.createEl("span", { cls: "tlb-task-text", text: e.task.text || "（空清单项）" });
-      const owner = findItem(this.plugin.settings, e.ref.projectId);
-      line.createEl("span", { cls: "tlb-hint", text: "← " + (owner ? displayName(owner) : "原项目") });
-      const jump = line.createEl("button", { cls: "tlb-task-op", text: "↗", title: "跳回原项目并定位该任务（或 Ctrl+点击本行）" });
+      line.ondragend = () => line.removeClass("tlb-task-dragging");
+      line.ondragover = (ev: DragEvent) => { ev.preventDefault(); line.addClass("tlb-task-drop-target"); };
+      line.ondragleave = () => line.removeClass("tlb-task-drop-target");
+      line.ondrop = (ev: DragEvent) => {
+        ev.preventDefault();
+        line.removeClass("tlb-task-drop-target");
+        void dropPinned(ev.dataTransfer ? ev.dataTransfer.getData("text/plain") : "", e.ref.id);
+      };
+      attachTouchDrag(grip, line, ".tlb-task-row", "tlb-task-drop-target", () => e.ref.id,
+        (node) => (node as HTMLElement).dataset.pin || "", dropPinned);
+      line.dataset.pin = e.ref.id;
+
+      if (e.kind === "task") {
+        const cb = line.createEl("input", { type: "checkbox" });
+        cb.checked = e.task.done;
+        cb.onclick = async (ev: MouseEvent) => {
+          ev.stopPropagation();
+          await toggleTask(this.app, e.pv, e.task, cb.checked);
+          await this.render();
+        };
+        line.createEl("span", { cls: "tlb-task-text", text: e.task.text || "（空清单项）" });
+        const owner = findItem(this.plugin.settings, e.ref.projectId);
+        line.createEl("span", { cls: "tlb-hint", text: "← " + (owner ? displayName(owner) : "原项目") });
+      } else if (e.kind === "project") {
+        line.createEl("span", { cls: "tlb-task-text", text: "◈ " + displayName(e.owner) });
+        line.createEl("span", { cls: "tlb-hint", text: "← 子项目 · " + e.done + "/" + e.total });
+      } else {
+        line.createEl("span", { cls: "tlb-task-text", text: "（已失效）" + (e.ref.text || "") });
+        line.createEl("span", { cls: "tlb-hint", text: e.why + " · 点 × 移除" });
+      }
+      // 0.1.9: every pinned row (task / project / stale) has an × key.
+      const unpin = line.createEl("button", { cls: "tlb-op", text: "×", title: "从置顶汇总移除" });
+      unpin.onclick = (ev: MouseEvent) => {
+        ev.stopPropagation();
+        unpinById(this.plugin.settings, e.ref.id);
+        void this.plugin.save().then(() => this.render());
+      };
+      const jump = line.createEl("button", { cls: "tlb-task-op", text: "↗", title: "跳回原位置并定位（或 Ctrl+点击本行）" });
       jump.onclick = (ev: MouseEvent) => { ev.stopPropagation(); void this.jumpToPinned(e.ref); };
       line.onclick = (ev: MouseEvent) => {
         if (ev.ctrlKey || ev.metaKey) { ev.preventDefault(); void this.jumpToPinned(e.ref); }
+      };
+      // 0.1.9: right-click on a pinned row: unpin + collapse-all.
+      line.oncontextmenu = (ev: MouseEvent) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const menu = new Menu(this.app);
+        menu.addItem((mi) => mi.setTitle("取消置顶（移出汇总）").setIcon("x")
+          .onClick(() => {
+            unpinById(this.plugin.settings, e.ref.id);
+            void this.plugin.save().then(() => this.render());
+          }));
+        menu.addItem((mi) => mi.setTitle("折叠全部项目和任务").setIcon("chevrons-down-up")
+          .onClick(() => void this.plugin.toggleAllPanels()));
+        menu.showAtMouseEvent(ev);
       };
     }
   }
@@ -1128,26 +1508,66 @@ class BoardView extends ItemView {
       new Notice("原项目已被删除");
       return;
     }
-    this.expanded.add(ref.projectId);
+    const changed = this.expandAncestors(ref.projectId);
+    if (changed) await this.plugin.save();
+    if (ref.kind === "project") {
+      await this.focusProject(ref.projectId);
+      return;
+    }
+    this.openPreview(ref.projectId);
     await this.render();
-    // Locate the exact task row after the DOM is rebuilt.
-    const rows = Array.from(this.contentEl.querySelectorAll("tr.tlb-preview-row .tlb-task-row")) as HTMLElement[];
-    const target = rows.find((r) => {
-      const pv = this.previews.get(ref.projectId);
-      if (!pv) return false;
-      // The owner's preview rows carry data-line; find by nearest preceding project row.
-      return r.dataset.line === String(ref.line);
-    });
+    const target = byData(this.contentEl, '.tlb-task-row[data-project="' + ref.projectId + '"]', "line", ref.line);
     if (target) {
       target.addClass("tlb-task-flash");
       if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" });
-      const doc = target.ownerDocument;
-      const win = doc.defaultView as (Window & { setTimeout?: (fn: () => void, ms: number) => number }) | null;
-      if (win && typeof win.setTimeout === "function") {
-        win.setTimeout(() => target.removeClass("tlb-task-flash"), 1800);
-      }
+      this.flashOff(target);
     } else {
       new Notice("已展开原项目；该任务行可能已被移动或删除");
+    }
+  }
+
+  /** 0.1.6: open a preview, applying the one-panel-at-a-time setting. */
+  private openPreview(id: string): void {
+    this.collapsePreviousExpand(id);
+    this.expanded.add(id);
+  }
+
+  /**
+   * 0.2.0: exclusive expand = sibling-level exclusivity. Expanding an item
+   * fully collapses every SIBLING's subtree (top-level projects included),
+   * and closes any panel that lived inside those siblings. Ancestors of the
+   * newly expanded item stay open, so its row is always visible.
+   */
+  private collapsePreviousExpand(nextId: string): void {
+    if (!getExclusiveExpand(this.plugin.settings)) return;
+    const collectIds = (it: ProjectItem, out: Set<string>): void => {
+      out.add(it.id);
+      for (const c of it.children || []) collectIds(c, out);
+    };
+    const foldTree = (it: ProjectItem): void => {
+      it.collapsed = true;
+      for (const c of it.children || []) foldTree(c);
+    };
+    const next = findItem(this.plugin.settings, nextId);
+    if (next) {
+      // tree item: fold all siblings of the item being expanded
+      const parentId = findParentId(this.plugin.settings, next.id);
+      const parent = parentId ? findItem(this.plugin.settings, parentId) : null;
+      const siblings = parent ? parent.children || [] : this.plugin.settings.projects;
+      const closed = new Set<string>();
+      for (const s of siblings) {
+        if (s.id === next.id) continue;
+        foldTree(s);
+        collectIds(s, closed);
+      }
+      for (const openId of Array.from(this.expanded)) {
+        if (openId === nextId) continue;
+        // panels still follow the global one-at-a-time rule
+        this.expanded.delete(openId);
+      }
+    } else {
+      // task / pinned panels keep the classic one-panel-at-a-time rule
+      this.expanded.clear();
     }
   }
 
@@ -1157,7 +1577,7 @@ class BoardView extends ItemView {
 
   private toggleExpand(id: string): void {
     if (this.expanded.has(id)) this.expanded.delete(id);
-    else this.expanded.add(id);
+    else this.openPreview(id);
     void this.render();
   }
 
@@ -1253,28 +1673,64 @@ class BoardView extends ItemView {
     await this.plugin.refreshViews();
   }
 
+  /**
+   * 0.1.7: every task source under a parent (itself + all descendants),
+   * de-duplicated by note path + line. Each task keeps its OWN owner id so
+   * checkbox edits and source-note jumps write back to the right project.
+   */
+  private async collectAggregateSources(
+    root: ProjectItem
+  ): Promise<Array<{ ownerId: string; ownerName: string; pv: PreviewData }>> {
+    const out: Array<{ ownerId: string; ownerName: string; pv: PreviewData }> = [];
+    const seenFile = new Set<string>();
+    const walk = async (item: ProjectItem): Promise<void> => {
+      const pv = await this.previewFor(item);
+      if (pv.file && pv.tasks.length) {
+        const key = pv.file.path;
+        if (!seenFile.has(key)) {
+          seenFile.add(key);
+          out.push({ ownerId: item.id, ownerName: displayName(item) || pv.file.basename, pv });
+        }
+      }
+      for (const child of item.children || []) await walk(child);
+    };
+    await walk(root);
+    return out;
+  }
+
   /** Inline pane: combined count + bar header, then one flat, editable task list. */
-  private drawPreview(tbody: HTMLTableSectionElement, id: string, pv: PreviewData): void {
+  private drawPreview(
+    tbody: HTMLTableSectionElement,
+    id: string,
+    pv: PreviewData,
+    sources?: Array<{ ownerId: string; ownerName: string; pv: PreviewData }>
+  ): void {
     const paneRow = tbody.createEl("tr", { cls: "tlb-preview-row" });
     const cell = paneRow.createEl("td", { cls: "tlb-preview-cell" });
     cell.setAttribute("colspan", "4");
     const box = cell.createDiv({ cls: "tlb-preview" });
 
+    // 0.1.7: fill the head AFTER the (possibly aggregated) task list is built
+    // so the count matches the rows actually shown.
     const head = box.createDiv({ cls: "tlb-preview-head" });
-    const st = countPreview(pv);
-    const v = pct(st.done, st.total);
-    head.createEl("span", { cls: "tlb-preview-stat", text: st.done + "/" + st.total });
-    const capsule = head.createDiv({ cls: "tlb-capsule" });
-    const track = capsule.createDiv({ cls: "tlb-track" });
-    track.createDiv({ cls: "tlb-seg tlb-done" }).style.width = v + "%";
-    track.createDiv({ cls: "tlb-seg tlb-todo" }).style.width = (100 - v) + "%";
-    head.createEl("span", { cls: "tlb-pct", text: v + "%" });
-    const src = head.createEl("span", { cls: "tlb-preview-src", text: pv.file ? pv.file.basename : "无关联笔记" });
-    src.title = pv.file ? pv.file.path : "";
-    const close = head.createEl("button", { cls: "tlb-op", text: "收起", title: "收起" });
-    close.onclick = () => this.toggleExpand(id);
+    const paintHead = (done: number, total: number): void => {
+      head.empty();
+      const v = pct(done, total);
+      head.createEl("span", { cls: "tlb-preview-stat", text: done + "/" + total });
+      const capsule = head.createDiv({ cls: "tlb-capsule" });
+      const track = capsule.createDiv({ cls: "tlb-track" });
+      track.createDiv({ cls: "tlb-seg tlb-done" }).style.width = v + "%";
+      track.createDiv({ cls: "tlb-seg tlb-todo" }).style.width = (100 - v) + "%";
+      head.createEl("span", { cls: "tlb-pct", text: v + "%" });
+      const src = head.createEl("span", { cls: "tlb-preview-src", text: pv.file ? pv.file.basename : "无关联笔记" });
+      src.title = pv.file ? pv.file.path : "";
+      const close = head.createEl("button", { cls: "tlb-op", text: "收起", title: "收起" });
+      close.onclick = () => this.toggleExpand(id);
+    };
 
-    if (!pv.tasks.length) {
+    const hasAggregate = !!(sources && sources.some((src) => src.pv.tasks.length));
+    if (!pv.tasks.length && !hasAggregate) {
+      paintHead(0, 0);
       box.createDiv({
         cls: "tlb-hint",
         text: pv.file ? "该范围内没有清单任务。" : "找不到关联笔记，或该行为手工行。",
@@ -1288,6 +1744,30 @@ class BoardView extends ItemView {
     // but are drawn as ordinary rows, no indentation, no nested container.
     const flat: FlatTask[] = [];
     flattenTasks(pv.tasks, "", flat);
+    // 0.1.7: aggregate mode merges every descendant note's tasks into one
+    // flat list. De-dup by note path + source line so a parent note and its
+    // heading-expanded children never show the same line twice.
+    type Owned = FlatTask & { ownerId: string; ownerName: string; ownerPv: PreviewData };
+    const owned: Owned[] = flat.map((f) => ({ ...f, ownerId: id, ownerName: pv.file ? pv.file.basename : "", ownerPv: pv }));
+    if (sources && sources.length) {
+      const keyOf = (o: Owned): string => (o.ownerPv.file ? o.ownerPv.file.path : "link:" + o.ownerPv.link) + "#" + o.task.line;
+      const seen = new Set(owned.map(keyOf));
+      for (const src of sources) {
+        if (src.ownerId === id) continue;
+        const sub: FlatTask[] = [];
+        flattenTasks(src.pv.tasks, "", sub);
+        for (const f of sub) {
+          const o: Owned = { ...f, ownerId: src.ownerId, ownerName: src.ownerName, ownerPv: src.pv };
+          const k = keyOf(o);
+          if (seen.has(k)) continue;
+          seen.add(k);
+          owned.push(o);
+        }
+      }
+    }
+    const flatOwned = owned as Array<FlatTask & { ownerId: string; ownerName: string; ownerPv: PreviewData }>;
+    const totalDone = owned.reduce((n, o) => n + (o.task.done ? 1 : 0), 0);
+    paintHead(totalDone, owned.length);
     // A just-inserted empty line is hidden by emptyTaskMode=exclude: keep it
     // visible for this one edit so the user can actually type into it.
     const pe = this.pendingEdit;
@@ -1295,7 +1775,7 @@ class BoardView extends ItemView {
       const raw = pv.text.split(/\r?\n/)[pe.line] || "";
       const m = /^\s*-\s*\[([ xX\/\-?>!])\]\s*(.*)$/.exec(raw);
       if (m) {
-        flat.push({
+        owned.push({
           task: {
             line: pe.line,
             done: m[1] === "x" || m[1] === "X",
@@ -1306,36 +1786,72 @@ class BoardView extends ItemView {
             noteLines: [],
             children: [],
           },
-          no: String(flat.length + 1),
+          no: String(owned.length + 1),
+          ownerId: id,
+          ownerName: pv.file ? pv.file.basename : "",
+          ownerPv: pv,
         });
       }
     }
-    const savedOrder = getTaskOrder(this.plugin.settings, id);
-    if (savedOrder.length) {
+    const ranks = new Map<string, Map<number, number>>();
+    for (const o of owned) {
+      if (ranks.has(o.ownerId)) continue;
       const rank = new Map<number, number>();
-      savedOrder.forEach((ln, i) => rank.set(ln, i));
-      flat.sort((a, b) => {
-        const ra = rank.has(a.task.line) ? (rank.get(a.task.line) as number) : Number.MAX_SAFE_INTEGER;
-        const rb = rank.has(b.task.line) ? (rank.get(b.task.line) as number) : Number.MAX_SAFE_INTEGER;
+      getTaskOrder(this.plugin.settings, o.ownerId).forEach((ln, i) => rank.set(ln, i));
+      ranks.set(o.ownerId, rank);
+    }
+    if ([...ranks.values()].some((r) => r.size)) {
+      // 0.1.8: ranks are PER OWNER, so they must never be compared across
+      // owners — that interleaved different sources by unrelated rank values.
+      // Group by owner block (collection order) first, rank inside the block.
+      const ownerIndex = new Map<string, number>();
+      for (const o of owned) if (!ownerIndex.has(o.ownerId)) ownerIndex.set(o.ownerId, ownerIndex.size);
+      owned.sort((a, b) => {
+        const oa = ownerIndex.get(a.ownerId) as number;
+        const ob = ownerIndex.get(b.ownerId) as number;
+        if (oa !== ob) return oa - ob;
+        const ra0 = ranks.get(a.ownerId) as Map<number, number>;
+        const rb0 = ranks.get(b.ownerId) as Map<number, number>;
+        const ra = ra0.has(a.task.line) ? (ra0.get(a.task.line) as number) : Number.MAX_SAFE_INTEGER;
+        const rb = rb0.has(b.task.line) ? (rb0.get(b.task.line) as number) : Number.MAX_SAFE_INTEGER;
         return ra - rb;
       });
     }
     if (getSortDoneLast(this.plugin.settings)) {
-      // Stable sort: unfinished first, finished grouped at the bottom. Each
-      // group keeps the order above (custom drag order, else source order).
-      flat.sort((a, b) => Number(a.task.done) - Number(b.task.done));
+      owned.sort((a, b) => Number(a.task.done) - Number(b.task.done));
     }
 
     const persistOrder = async (): Promise<void> => {
-      setTaskOrder(this.plugin.settings, id, flat.map((f) => f.task.line));
+      const byOwner = new Map<string, number[]>();
+      for (const o of owned) {
+        const arr = byOwner.get(o.ownerId) || [];
+        arr.push(o.task.line);
+        byOwner.set(o.ownerId, arr);
+      }
+      for (const [oid, lines] of byOwner) setTaskOrder(this.plugin.settings, oid, lines);
       await this.plugin.save();
     };
 
-    for (const { task: t, no } of flat) {
-      const autoEdit = !!(pe && pe.id === id && t.line === pe.line);
+    const parseDragTask = (raw: string): { owner: string; line: number } | null => {
+      if (!raw) return null;
+      const at = raw.indexOf(":");
+      if (at < 0) {
+        const n = Number(raw);
+        return Number.isFinite(n) ? { owner: id, line: n } : null;
+      }
+      const owner = raw.slice(0, at);
+      const line = Number(raw.slice(at + 1));
+      return Number.isFinite(line) ? { owner, line } : null;
+    };
+
+    for (const o of owned) {
+      const { task: t, no, ownerId: oid, ownerPv: opv, ownerName: oname } = o;
+      const autoEdit = !!(pe && pe.id === oid && t.line === pe.line);
       if (autoEdit) this.pendingEdit = null;
       const line = list.createDiv({ cls: "tlb-task-row" });
       line.dataset.line = String(t.line);
+      line.dataset.project = oid;
+      const ref = oid + ":" + t.line;
 
       // Six-dot drag handle, placed BEFORE the number. Drag reorders only the
       // preview priority (persisted in settings), never the source note.
@@ -1343,25 +1859,20 @@ class BoardView extends ItemView {
       grip.setAttribute("title", "拖动调整执行顺序（只改本看板，不动原笔记）");
       line.setAttribute("draggable", "true");
       const dropTask = async (fromStr: string, toStr: string): Promise<void> => {
-        const from = Number(fromStr);
-        const target = Number(toStr);
-        if (!Number.isFinite(from) || !Number.isFinite(target) || from === target) return;
-        const idx = flat.findIndex((f) => f.task.line === from);
-        const to = flat.findIndex((f) => f.task.line === target);
-        if (idx < 0 || to < 0) return;
-        // 0.0.9: same-level only. A task may be reordered inside its own
-        // sibling group, never across hierarchy levels.
-        const parentOf = (no: string): string => {
-          const bits = no.split(".");
-          bits.pop();
-          return bits.join(".");
-        };
-        if (parentOf(flat[idx].no) !== parentOf(flat[to].no)) {
-          new Notice("任务只能在同级之间调整顺序，不能跨级移动。");
+        const from = parseDragTask(fromStr);
+        const target = parseDragTask(toStr);
+        if (!from || !target || !from.owner || !target.owner) return;
+        if (from.owner !== target.owner) {
+          new Notice("汇总视图中只能在同一来源项目的任务之间调序。");
           return;
         }
-        const [moved] = flat.splice(idx, 1);
-        flat.splice(to, 0, moved);
+        const idx = owned.findIndex((f) => f.ownerId === from.owner && f.task.line === from.line);
+        const to = owned.findIndex((f) => f.ownerId === target.owner && f.task.line === target.line);
+        if (idx < 0 || to < 0 || idx === to) return;
+        // 0.1.6: any two tasks in the SAME source may swap priority, including
+        // tasks from different heading levels. `no` stays untouched.
+        const [moved] = owned.splice(idx, 1);
+        owned.splice(to, 0, moved);
         await persistOrder();
         await this.render();
       };
@@ -1370,7 +1881,7 @@ class BoardView extends ItemView {
           if (typeof e.preventDefault === "function") e.preventDefault();
           return;
         }
-        if (e.dataTransfer) e.dataTransfer.setData("text/plain", String(t.line));
+        if (e.dataTransfer) e.dataTransfer.setData("text/plain", ref);
         line.addClass("tlb-task-dragging");
       };
       line.ondragend = () => line.removeClass("tlb-task-dragging");
@@ -1382,15 +1893,18 @@ class BoardView extends ItemView {
       line.ondrop = async (e: DragEvent) => {
         e.preventDefault();
         line.removeClass("tlb-task-drop-target");
-        await dropTask(e.dataTransfer ? e.dataTransfer.getData("text/plain") : "", String(t.line));
+        await dropTask(e.dataTransfer ? e.dataTransfer.getData("text/plain") : "", ref);
       };
       attachTouchDrag(
         grip,
         line,
         ".tlb-task-row",
         "tlb-task-drop-target",
-        () => String(t.line),
-        (el) => (el as HTMLElement).dataset.line || "",
+        () => ref,
+        (el) => {
+          const node = el as HTMLElement;
+          return node.dataset.project ? node.dataset.project + ":" + (node.dataset.line || "") : (node.dataset.line || "");
+        },
         dropTask
       );
 
@@ -1399,12 +1913,13 @@ class BoardView extends ItemView {
       cb.checked = t.done;
       cb.onclick = async (e: MouseEvent) => {
         e.stopPropagation();
-        await toggleTask(this.app, pv, t, cb.checked);
+        await toggleTask(this.app, opv, t, cb.checked);
         await this.render();
       };
       const isEmpty = !t.text.trim();
       const text = line.createEl("span", { cls: "tlb-task-text" + (isEmpty ? " tlb-task-empty" : "") });
       renderRichText(text, t.text);
+      if (oid !== id) line.createEl("span", { cls: "tlb-task-source", text: "← " + oname });
       if (isEmpty) {
         // An empty span has no hit area: show a real DOM placeholder so the
         // row stays clickable and editable (the reported empty-item bug).
@@ -1413,9 +1928,9 @@ class BoardView extends ItemView {
       text.title = "点击编辑；Ctrl/Cmd+Enter 跳到源笔记该行";
       text.onclick = (e: MouseEvent) => {
         e.stopPropagation();
-        this.beginEdit(text, pv, t);
+        this.beginEdit(text, opv, t);
       };
-      if (autoEdit) this.beginEdit(text, pv, t);
+      if (autoEdit) this.beginEdit(text, opv, t);
       // Right-click (long-press on touch) inserts a new checkbox in the
       // source note, either at the same level or one level deeper.
       line.oncontextmenu = (e: MouseEvent) => {
@@ -1424,22 +1939,25 @@ class BoardView extends ItemView {
         const menu = new Menu(this.app);
         menu.addItem((item) =>
           item.setTitle("插入任务（同级）").setIcon("plus")
-            .onClick(() => void this.insertTask(pv, t, false, id))
+            .onClick(() => void this.insertTask(opv, t, false, oid))
         );
         menu.addItem((item) =>
           item.setTitle("插入子任务（下一级）").setIcon("indent")
-            .onClick(() => void this.insertTask(pv, t, true, id))
+            .onClick(() => void this.insertTask(opv, t, true, oid))
         );
-        const pinned = isPinned(this.plugin.settings, id, t.line);
+        const pinned = isPinned(this.plugin.settings, oid, t.line);
         menu.addItem((item) =>
           item.setTitle(pinned ? "取消置顶（移出汇总）" : "置顶到汇总")
             .setIcon(pinned ? "x" : "pin")
             .onClick(() => {
-              if (pinned) unpinTask(this.plugin.settings, id, t.line);
-              else pinTask(this.plugin.settings, id, t.line, t.text);
+              if (pinned) unpinTask(this.plugin.settings, oid, t.line);
+              else pinTask(this.plugin.settings, oid, t.line, t.text);
               void this.plugin.save().then(() => this.render());
             })
         );
+        // 0.1.9: collapse everything from any task's context menu.
+        menu.addItem((item2) => item2.setTitle("折叠全部项目和任务").setIcon("chevrons-down-up")
+          .onClick(() => void this.plugin.toggleAllPanels()));
         menu.showAtMouseEvent(e);
       };
 
@@ -1447,7 +1965,7 @@ class BoardView extends ItemView {
       const jump = line.createEl("button", { cls: "tlb-task-op tlb-task-jump", text: "↗", title: "跳到源笔记该任务行" });
       jump.onclick = (e: MouseEvent) => {
         e.stopPropagation();
-        void this.jumpToTask(pv, t);
+        void this.jumpToTask(opv, t);
       };
     }
   }
@@ -1485,15 +2003,56 @@ async function expandHeadingsFor(app: App, settings: BoardSettings, item: Projec
   if (!file) return;
   let text = "";
   try { text = await app.vault.cachedRead(file); } catch (_e) { return; }
-  // Headings whose whole section has no checklist task are not shown as
-  // sub-projects. Structural parents of task-bearing headings are kept.
-  const tree = pruneEmptyHeadings(text, headingTree(text, file.basename));
+  // 0.1.8: sub-projects start at the NEAREST heading level that directly
+  // holds checklist tasks; taskless levels are skipped (their derived
+  // descendants lift up), so `#`(empty) -> `##`(tasks) yields ## children and
+  // `###`(empty) -> `####`(tasks) chains 二级 -> 四级 directly.
+  const tree = taskHeadingTree(text, file.basename);
   const build = (nodes: ReturnType<typeof headingTree>): ProjectItem[] => nodes.map((n) => {
     const child = newProject(n.title, n.link, true);
     child.children = build(n.children);
     return child;
   });
   setAutoChildren(item, build(tree));
+}
+
+/**
+ * 0.1.8: rebuild one item's auto heading children with taskHeadingTree
+ * (taskless levels skipped). Manual children and the old collapsed state
+ * (matched by link) are preserved. Returns true when the derived tree
+ * differs from what is stored, so callers only persist real changes.
+ */
+async function rederiveHeadingChildren(app: App, item: ProjectItem): Promise<boolean> {
+  const sub = parseLink(item.link);
+  if (!sub || !sub.path || sub.heading || sub.block) return false; // whole notes only
+  const file = fileFor(app, sub.path, "");
+  if (!file) return false;
+  let text = "";
+  try { text = await app.vault.cachedRead(file); } catch (_e) { return false; }
+  const build = (nodes: ReturnType<typeof headingTree>): ProjectItem[] => nodes.map((n) => {
+    const child = newProject(n.title, n.link, true);
+    child.children = build(n.children);
+    return child;
+  });
+  const fresh = build(taskHeadingTree(text, file.basename));
+  const sameShape = (a: ProjectItem[], b: ProjectItem[]): boolean =>
+    a.length === b.length && a.every((x, i) =>
+      x.name === b[i].name && x.link === b[i].link && sameShape(x.children, b[i].children));
+  const oldAuto = item.children.filter((c) => c.auto);
+  if (sameShape(fresh, oldAuto)) return false;
+  const carry = (nodes: ProjectItem[], olds: ProjectItem[]): void => {
+    for (const n of nodes) {
+      const old = olds.find((o) => o.link === n.link);
+      if (old) {
+        n.collapsed = old.collapsed;
+        carry(n.children, old.children.filter((c) => c.auto));
+      }
+    }
+  };
+  carry(fresh, oldAuto);
+  const manual = item.children.filter((c) => !c.auto);
+  item.children = fresh.concat(manual);
+  return true;
 }
 
 async function applyProjectLinks(
@@ -1508,8 +2067,11 @@ async function applyProjectLinks(
   const item = id ? findItem(settings, id) : addProject(settings, data, parentId);
   if (!item) return;
   const links = parseLinks(data.link);
+  // 0.1.5: parent KEEPS its link so its row still shows aggregate progress.
+  // A single linked note keeps the legacy heading-expansion on the parent;
+  // multiple notes become sibling auto children next to manual ones.
+  // collectStats de-duplicates identical note+line tasks, so no double count.
   if (links.length > 1) {
-    item.link = ""; // parent becomes a manual row; each note a child
     item.children = item.children.filter((c) => !c.auto);
     for (const link of links) {
       const child = newProject("", link, true);
@@ -1597,6 +2159,32 @@ class TaskListSettingTab extends PluginSettingTab {
           await this.plugin.refreshViews();
         });
         return t;
+      });
+
+    new Setting(containerEl)
+      .setName("进度条：已完成颜色")
+      .setDesc("进度条左侧已完成部分的主色；浅/深条纹按同色自动生成，改后立即生效。")
+      .addColorPicker((picker) => {
+        picker.setValue(getBarColorDone(this.plugin.settings));
+        picker.onChange(async (value) => {
+          this.plugin.settings.barColorDone = normalizeBarColor(value, DEFAULT_BAR_DONE);
+          await this.plugin.save();
+          await this.plugin.refreshViews();
+        });
+        return picker;
+      });
+
+    new Setting(containerEl)
+      .setName("进度条：未完成颜色")
+      .setDesc("进度条右侧未完成部分的主色；浅/深条纹按同色自动生成，改后立即生效。")
+      .addColorPicker((picker) => {
+        picker.setValue(getBarColorTodo(this.plugin.settings));
+        picker.onChange(async (value) => {
+          this.plugin.settings.barColorTodo = normalizeBarColor(value, DEFAULT_BAR_TODO);
+          await this.plugin.save();
+          await this.plugin.refreshViews();
+        });
+        return picker;
       });
 
     new Setting(containerEl)
@@ -1767,16 +2355,61 @@ class TaskListSettingTab extends PluginSettingTab {
         return t;
       });
     new Setting(containerEl)
-      .setName("同步笔记操作")
-      .setDesc("立即写入：data.json → md；从笔记恢复：手动改过 md 后点此写回 data.json。")
+      .setName("自动同步备份")
+      .setDesc("打开后，按下面的分钟间隔把 data.json 备份到设置同步笔记（data.json → md）。关闭则完全不自动写入；反向同步已移除，笔记改名由插件监听自动维护关联。")
+      .addToggle((t) => {
+        t.setValue(s.syncEnabled !== false);
+        t.onChange(async (v) => {
+          s.syncEnabled = v;
+          await this.plugin.save();
+          this.plugin.restartSyncTimer();
+        });
+      });
+    new Setting(containerEl)
+      .setName("备份间隔（分钟）")
+      .setDesc("手写输入一个正整数，例如 30 表示每 30 分钟自动备份一次。改动立即生效，无需重启。")
+      .addText((t) => {
+        t.setValue(String(typeof s.syncMinutes === "number" && s.syncMinutes >= 1 ? Math.floor(s.syncMinutes) : 30));
+        t.setPlaceholder("30");
+        t.onChange(async (v) => {
+          const n = Number(v);
+          if (!Number.isFinite(n) || n < 1) return;
+          s.syncMinutes = Math.floor(n);
+          await this.plugin.save();
+          this.plugin.restartSyncTimer();
+        });
+        return t;
+      });
+    new Setting(containerEl)
+      .setName("立即备份一次")
+      .setDesc("不等定时器，立刻把当前 data.json 写入设置同步笔记。")
       .addButton((b) => b.setButtonText("立即写入同步笔记").onClick(async () => {
-        await this.plugin.writeMirror();
-      }))
-      .addButton((b) => b.setButtonText("从笔记恢复").setCta().onClick(async () => {
-        const n = await this.plugin.syncFromMirror(true);
-        new Notice(n ? "已从同步笔记更新 " + n + " 处" : "同步笔记与当前设置一致");
-        this.display();
+        await this.plugin.writeMirror(true);
       }));
+    new Setting(containerEl)
+      .setName("父级不汇总全部子任务")
+      .setDesc("开启后，展开父项目不再显示所有子项目任务合并的汇总清单（汇总A），只显示下面的子项目，展开子项目才有任务列表。关闭则在展开父项目时把父与所有后代任务合并为一张清单（标注来源，同一笔记同一行只出现一次，勾选/编辑仍写回各自源笔记）。")
+      .addToggle((t) => {
+        t.setValue(getNoAggregateChildren(this.plugin.settings));
+        t.onChange(async (v) => {
+          this.plugin.settings.noAggregateChildren = v;
+          await this.plugin.save();
+          await this.plugin.refreshViews();
+        });
+        return t;
+      });
+    new Setting(containerEl)
+      .setName("非展即收（同时只展开一个项目）")
+      .setDesc("开启后，展开某个项目的任务面板时，其它已展开的项目与置顶汇总会自动收起；适合逐项推进。")
+      .addToggle((t) => {
+        t.setValue(getExclusiveExpand(this.plugin.settings));
+        t.onChange(async (v) => {
+          this.plugin.settings.exclusiveExpand = v;
+          await this.plugin.save();
+          await this.plugin.refreshViews();
+        });
+        return t;
+      });
 
     const dump = (title: string, list: ProjectItem[], restore: (id: string) => boolean): void => {
       containerEl.createEl("h4", { text: title + "（" + list.length + "）" });
@@ -1825,6 +2458,10 @@ class TaskListSettingTab extends PluginSettingTab {
 export default class TaskListPlugin extends Plugin {
   settings: BoardSettings = makeSettings();
   private timer: number | null = null;
+  /** 0.1.5: periodic backup timer; cleared on unload / settings change. */
+  private syncTimer: number | null = null;
+  /** 0.1.6: always-visible bottom-right collapse / expand button. */
+  private collapseFab: HTMLElement | null = null;
 
   async onload(): Promise<void> {
     try {
@@ -1843,6 +2480,16 @@ export default class TaskListPlugin extends Plugin {
       },
     });
 
+    // 0.1.7: bindable command for the collapse-all action (top button and
+    // bottom-right floating button share the same handler).
+    this.addCommand({
+      id: "toggle-all-panels",
+      name: "折叠/展开全部项目和任务",
+      callback: () => {
+        void this.toggleAllPanels();
+      },
+    });
+
     this.addCommand({
       id: "add-project",
       name: "添加项目",
@@ -1856,27 +2503,46 @@ export default class TaskListPlugin extends Plugin {
     });
 
     this.addSettingTab(new TaskListSettingTab(this.app, this));
+    this.addCollapseFab();
+
+    // 0.1.5: one-time migration of top-level note links into sibling auto
+    // children (idempotent), then persist so the change survives a restart.
+    // When heading expansion is on, a linked note is already represented by
+    // its heading children; skip migration so we don't add a duplicate twin.
+    if (!getExpandHeadings(this.settings) && migrateNoteChildren(this.settings)) {
+      void this.saveData(this.settings);
+    }
+
+    // 0.1.8: with heading expansion on, rebuild auto heading children once at
+    // load using the new "skip taskless levels" derivation. Idempotent: the
+    // tree is rewritten (collapsed states carried over) only when it differs.
+    if (getExpandHeadings(this.settings)) {
+      void this.rederiveHeadingTrees().then(async (changed) => {
+        if (!changed) return;
+        await this.saveData(this.settings);
+        await this.refreshViews();
+      });
+    }
 
     const dropped = pruneDeleted(this.settings);
     if (dropped) void this.saveData(this.settings);
 
+    this.restartSyncTimer();
+
     this.registerEvent(
       this.app.vault.on("modify", (file) => {
         if (!(file instanceof TFile) || file.extension !== "md") return;
-        if (isSyncNotePath(file.path, this.settings) && !this.mirrorWriting) {
-          // A hand-edited mirror note is a rename repair request.
-          if (this.timer !== null) window.clearTimeout(this.timer);
-          this.timer = window.setTimeout(() => {
-            this.timer = null;
-            void this.syncFromMirror();
-          }, 500);
-          return;
-        }
+        // 0.1.5: the mirror note is backup-only. Hand edits to it are NOT
+        // written back into data.json any more; rename repair is driven by
+        // the vault "rename" event below.
+        if (isSyncNotePath(file.path, this.settings)) return;
         this.scheduleRefresh(file.path);
       })
     );
 
-    // 0.1.0: Obsidian renames a note -> repair every stored wikilink.
+    // 0.1.5: Obsidian rename/move -> repair every stored wikilink in projects,
+    // heading snapshot, archived and trashed trees. Renaming a linked note
+    // therefore keeps each project/child association without any md round-trip.
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath: string) => {
         if (!(file instanceof TFile) || file.extension !== "md") return;
@@ -1892,20 +2558,94 @@ export default class TaskListPlugin extends Plugin {
     );
   }
 
+  /** 0.1.8: rebuild every whole-note link's auto heading children at load. */
+  private async rederiveHeadingTrees(): Promise<boolean> {
+    let changed = false;
+    const walk = async (list: ProjectItem[]): Promise<void> => {
+      for (const it of list) {
+        if (it.link) {
+          try {
+            changed = (await rederiveHeadingChildren(this.app, it)) || changed;
+          } catch (_e) { /* keep going; next load retries */ }
+        }
+        await walk(it.children || []);
+      }
+    };
+    await walk(this.settings.projects);
+    return changed;
+  }
+
+  /** Periodic data.json -> md backup. Interval comes from settings (minutes). */
+  restartSyncTimer(): void {
+    if (this.syncTimer !== null) {
+      window.clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+    if (this.settings.syncEnabled === false) return;
+    const mins = typeof this.settings.syncMinutes === "number" && this.settings.syncMinutes >= 1
+      ? Math.floor(this.settings.syncMinutes) : 30;
+    this.syncTimer = window.setInterval(() => {
+      void this.writeMirror(false);
+    }, mins * 60 * 1000);
+  }
+
+  /** 0.1.6: floating button stays in the workspace regardless of active tab. */
+  private addCollapseFab(): void {
+    const btn = docBody().createEl("button", {
+      cls: "tlb-fab", text: "⇱", title: "一键折叠全部项目和任务；全部折叠时再点则全部展开",
+    });
+    this.registerDomEvent(btn, "click", () => void this.toggleAllPanels());
+    this.collapseFab = btn;
+  }
+
+  private boardViews(): BoardView[] {
+    const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE) || [];
+    return leaves.map((leaf) => leaf.view).filter((v): v is BoardView => v instanceof BoardView);
+  }
+
+  async toggleAllPanels(): Promise<void> {
+    const views = this.boardViews();
+    let anyOpen = views.some((v) => v.hasOpenPanels());
+    const walk = (list: ProjectItem[]): void => {
+      for (const it of list) { if (!it.collapsed) anyOpen = true; walk(it.children || []); }
+    };
+    walk(this.settings.projects);
+    if (anyOpen) {
+      for (const v of views) v.collapseAll();
+      if (this.collapseFab) this.collapseFab.textContent = "⇲";
+      new Notice("已折叠全部项目和任务");
+    } else {
+      for (const v of views) v.expandAll();
+      if (this.collapseFab) this.collapseFab.textContent = "⇱";
+      new Notice("已展开全部项目");
+    }
+    await this.save();
+    for (const v of views) await v.render();
+  }
+
   onunload(): void {
     if (this.timer !== null) window.clearTimeout(this.timer);
+    if (this.syncTimer !== null) {
+      window.clearInterval(this.syncTimer);
+      this.syncTimer = null;
+    }
+    if (this.collapseFab) {
+      this.collapseFab.remove();
+      this.collapseFab = null;
+    }
   }
 
   /** Guard against the mirror's own modify event triggering a loop. */
   private mirrorWriting = false;
 
   async save(): Promise<void> {
+    // 0.1.5: persistence only. Mirror backup is now opt-in / timed, so a
+    // project edit no longer rewrites the md note on every keystroke.
     await this.saveData(this.settings);
-    await this.writeMirror();
   }
 
   /** data.json -> the user's md note (created on first save). */
-  async writeMirror(): Promise<boolean> {
+  async writeMirror(interactive = true): Promise<boolean> {
     const name = normalizeNoteName(this.settings.syncNote || DEFAULT_SYNC_NOTE);
     if (!name) {
       new Notice("同步笔记名不能为空");
@@ -1928,7 +2668,7 @@ export default class TaskListPlugin extends Plugin {
       this.settings.syncNotePath = file.path;
       this.settings.syncAt = Date.now();
       await this.saveData(this.settings);
-      new Notice("已写入同步笔记：" + file.path);
+      if (interactive) new Notice("已写入同步笔记：" + file.path);
       return true;
     } catch (e) {
       new Notice("写入同步笔记失败：" + (e instanceof Error ? e.message : String(e)));
@@ -1936,30 +2676,6 @@ export default class TaskListPlugin extends Plugin {
     } finally {
       this.mirrorWriting = false;
     }
-  }
-
-  /** md note -> data.json. Only wikilinks / retention are trusted from the md. */
-  async syncFromMirror(interactive = false): Promise<number> {
-    const file = await syncFileFor(this.app, this.settings);
-    if (!(file instanceof TFile)) {
-      if (interactive) new Notice("找不到同步笔记：" + normalizeNoteName(this.settings.syncNote || DEFAULT_SYNC_NOTE));
-      return 0;
-    }
-    if (this.settings.syncNotePath !== file.path) {
-      this.settings.syncNotePath = file.path;
-      this.settings.syncNote = file.basename;
-      await this.saveData(this.settings);
-    }
-    let text = "";
-    try { text = await this.app.vault.cachedRead(file); } catch (_e) { return 0; }
-    const changes = applyMirror(this.settings, text);
-    if (!changes.length) return 0;
-    // Do NOT rewrite the md here: the user's edit is the source of truth.
-    this.mirrorWriting = true;
-    try { await this.saveData(this.settings); } finally { this.mirrorWriting = false; }
-    await this.refreshViews();
-    if (interactive) new Notice("已同步 " + changes.length + " 处：" + changes.slice(0, 3).join("；"));
-    return changes.length;
   }
 
   private views(): BoardView[] {

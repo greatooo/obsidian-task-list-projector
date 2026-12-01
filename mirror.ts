@@ -8,8 +8,11 @@ import {
   ProjectItem,
   allProjectTrees,
   getArchived,
+  getBarColorDone,
+  getBarColorTodo,
   getDeleted,
   getPinned,
+  normalizeBarColor,
 } from "./model";
 
 export const DEFAULT_SYNC_NOTE = "Task List Projector设置同步.md";
@@ -31,6 +34,8 @@ export interface MirrorData {
   deleted: MirrorRow[];
   headingBefore: MirrorRow[];
   retentionDays: number;
+  colorDone?: string;
+  colorTodo?: string;
 }
 
 function rows(list: ProjectItem[], depth: number, out: MirrorRow[]): void {
@@ -77,24 +82,25 @@ export function serializeMirror(settings: BoardSettings): string {
     rows([d.item], 0, o);
     return { ...o[0], at: d.at };
   });
-  const pinned: MirrorRow[] = getPinned(settings).map((p) => ({
+  const pinned: Array<MirrorRow & { isProject?: boolean }> = getPinned(settings).map((p) => ({
     id: p.projectId,
     link: "",
     indent: 0,
     text: p.text || "",
     at: p.line,
+    isProject: p.kind === "project",
   }));
   const days = typeof settings.deletedRetentionDays === "number" ? settings.deletedRetentionDays : 30;
   const out = [
     "# Task List Projector 设置同步",
     "",
-    "> 本笔记由插件自动写入。手动改下面 `[[笔记名]]` 的名字并保存，插件会把新链接反向同步回 data.json，任务不会断联；`<!-- tlp:id=... -->` 是匹配用的身份标记，请勿删除。",
+    "> 本笔记由插件自动写入，仅作备份：手动改这里不会写回 data.json。笔记/子项目改名由插件监听 Obsidian rename 事件自动维护关联；`<!-- tlp:id=... -->` 是匹配用的身份标记，请勿删除。",
     "",
     "## 置顶项目",
   ];
   if (!pinned.length) out.push("（无）");
   for (const p of pinned) {
-    out.push("- 原项目 `" + p.id + "` · 行 " + (p.at + 1) + " · " + (p.text || "（任务文本缺失）"));
+    out.push("- 原项目 `" + p.id + "` · " + (p.isProject ? "子项目" : "行 " + (p.at + 1)) + " · " + (p.text || "（任务文本缺失）"));
   }
   out.push("", "## 当前项目");
   if (!cur.length) out.push("（无）");
@@ -114,6 +120,10 @@ export function serializeMirror(settings: BoardSettings): string {
   out.push("- 同步笔记：" + (settings.syncNote || DEFAULT_SYNC_NOTE));
   out.push("- 已删除项目保留天数：" + days);
   out.push("- 标题拆分为嵌套子项：" + (settings.expandHeadings ? "开" : "关"));
+  out.push("- 非展即收：" + (settings.exclusiveExpand ? "开" : "关"));
+  out.push("- 父级不汇总全部子任务：" + (settings.noAggregateChildren ? "开" : "关"));
+  out.push("- 已完成颜色：" + getBarColorDone(settings));
+  out.push("- 未完成颜色：" + getBarColorTodo(settings));
   out.push("");
   return out.join("\n");
 }
@@ -129,6 +139,12 @@ export function parseMirror(text: string): MirrorData {
     if (/^##\s+/.test(raw)) {
       section = raw.replace(/^##\s+/, "").trim();
       continue;
+    }
+    if (section.indexOf("设置") >= 0) {
+      const cm = /已完成颜色[:：]\s*(\S+)/.exec(raw);
+      if (cm) out.colorDone = cm[1];
+      const tm = /未完成颜色[:：]\s*(\S+)/.exec(raw);
+      if (tm) out.colorTodo = tm[1];
     }
     const idm = ID_MARK.exec(raw);
     if (!idm) continue;
@@ -206,6 +222,16 @@ export function applyMirror(settings: BoardSettings, text: string): string[] {
   if (data.retentionDays !== settings.deletedRetentionDays) {
     settings.deletedRetentionDays = data.retentionDays;
     changes.push("保留天数 " + data.retentionDays);
+  }
+  const done = normalizeBarColor(data.colorDone, "");
+  if (done && done !== getBarColorDone(settings)) {
+    settings.barColorDone = done;
+    changes.push("已完成颜色 " + done);
+  }
+  const todo = normalizeBarColor(data.colorTodo, "");
+  if (todo && todo !== getBarColorTodo(settings)) {
+    settings.barColorTodo = todo;
+    changes.push("未完成颜色 " + todo);
   }
   return changes;
 }
