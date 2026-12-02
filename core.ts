@@ -589,7 +589,21 @@ export function resolveRange(text: string, sub: Subpath | null): RangeResult {
   let hits = heads.filter((h) => h.text === want);
   if (!hits.length) hits = heads.filter((h) => h.text.toLowerCase() === want.toLowerCase());
   if (!hits.length) return { ok: false, error: "heading" };
-  const h = hits[0];
+  // 0.2.3: duplicate heading names (two "## 个人项目或任务") used to resolve
+  // to the FIRST one even if it had no checklist, leaving a 0/0 child while
+  // derivation had picked the populated one. Prefer the same-name heading
+  // whose own section actually contains a checklist task.
+  const sectionHasTask = (head: { line: number; level: number }): boolean => {
+    let stop = n;
+    for (const o of heads) {
+      if (o.line > head.line && o.level <= head.level) { stop = o.line; break; }
+    }
+    for (let i = head.line + 1; i < stop; i += 1) {
+      if (/^\s*[-*+]\s+\[[ xX\/\-?>!]\]/.test(lines[i])) return true;
+    }
+    return false;
+  };
+  const h = hits.find(sectionHasTask) || hits[0];
   let end = n;
   for (const o of heads) {
     if (o.line > h.line && o.level <= h.level) {
@@ -1319,9 +1333,17 @@ export function pruneEmptyHeadings(text: string, nodes: HeadingNode[]): HeadingN
  *   `### 三级` (no tasks) -> `#### 四级` (tasks) => chain 二级 -> 四级.
  * A heading that itself has direct tasks is kept WITH its derived children.
  */
-export function taskHeadingTree(text: string, noteName: string): HeadingNode[] {
+export function taskHeadingTree(text: string, noteName: string, excludeEmpty = false): HeadingNode[] {
   const lines = String(text ?? "").split(/\r?\n/);
   const taskLine = /^\s*[-*+]\s+\[[ xX\/\-?>!]\]/;
+  // 0.2.3: with emptyTaskMode=exclude a bare `- [ ] ` is not a task, so a
+  // heading holding only blank checklist items must not spawn a 0/0 child.
+  const countsAsTask = (raw: string): boolean => {
+    if (!taskLine.test(raw)) return false;
+    if (!excludeEmpty) return true;
+    const m = /^\s*[-*+]\s+\[[ xX\/\-?>!]\]\s*(.*)$/.exec(raw);
+    return !!(m && m[1].trim());
+  };
   const nextHeading = (idx: number): number => {
     for (let j = idx + 1; j < lines.length; j += 1) {
       if (/^#{1,6}\s+/.test(lines[j])) return j;
@@ -1335,7 +1357,7 @@ export function taskHeadingTree(text: string, noteName: string): HeadingNode[] {
       const end = nextHeading(n.line);
       let direct = false;
       for (let j = n.line + 1; j < end; j += 1) {
-        if (taskLine.test(lines[j])) { direct = true; break; }
+        if (countsAsTask(lines[j])) { direct = true; break; }
       }
       if (direct) out.push({ ...n, children: kids });
       else out.push(...kids); // taskless level: lift the derived chain up

@@ -1,6 +1,6 @@
 /**
  * Build TaskList (task-list-projector) into the Obsidian plugins folder.
- * Usage: node build.js                         (defaults to E:/OObsidian/.obsidian/plugins/task-list-projector)
+ * Usage: node build.js                         (defaults to ./task-list-projector/)
  *        TASKLIST_OUT=<dir> node build.js
  */
 const fs = require("fs");
@@ -9,7 +9,7 @@ const path = require("path");
 function loadEsbuild() {
   const candidates = [
     "esbuild",
-    "C:/Users/86159/.workbuddy/binaries/node/workspace/node_modules/esbuild",
+    path.join(__dirname, "node_modules", "esbuild"),
     process.env.ESBUILD_PATH,
   ].filter(Boolean);
   for (const c of candidates) {
@@ -25,7 +25,7 @@ function loadEsbuild() {
 
 const esbuild = loadEsbuild();
 const SRC = __dirname;
-const OUT = process.env.TASKLIST_OUT || "E:/OObsidian/.obsidian/plugins/task-list-projector";
+const OUT = process.env.TASKLIST_OUT || path.join(SRC, "task-list-projector");
 fs.mkdirSync(OUT, { recursive: true });
 
 esbuild.buildSync({

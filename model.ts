@@ -29,6 +29,8 @@ export interface PinnedRef {
   text: string;
   /** 0.1.6: "task" (default, legacy) or "project" (whole subproject). */
   kind?: "task" | "project";
+  /** 0.2.3: original task text; lets a pin survive source-line shifts. */
+  anchor?: string;
 }
 
 /**
@@ -49,6 +51,13 @@ export interface RefLink {
 /** 0.1.4: default progress-bar colours: rgb(107,189,179) / rgb(253,119,242). */
 export const DEFAULT_BAR_DONE = "#6BBDB3";
 export const DEFAULT_BAR_TODO = "#FD77F2";
+/** 0.2.3: board font size in px (12–24), default 14. */
+export const DEFAULT_FONT_SIZE = 14;
+
+export function getFontSize(s: BoardSettings): number {
+  const n = (s as { fontSize?: unknown }).fontSize;
+  return typeof n === "number" && Number.isFinite(n) ? Math.max(12, Math.min(24, Math.round(n))) : DEFAULT_FONT_SIZE;
+}
 
 export interface BoardSettings {
   projects: ProjectItem[];
@@ -109,6 +118,8 @@ export interface BoardSettings {
   /** 0.1.4: progress-bar colours from the settings colour pickers. */
   barColorDone?: string;
   barColorTodo?: string;
+  /** 0.2.3: board font size in px (12–24). */
+  fontSize?: number;
 }
 
 /** A deleted project kept in the trash with the time of deletion. */
@@ -159,6 +170,7 @@ export function makeSettings(): BoardSettings {
     refLinks: [],
     barColorDone: DEFAULT_BAR_DONE,
     barColorTodo: DEFAULT_BAR_TODO,
+    fontSize: DEFAULT_FONT_SIZE,
   };
 }
 
@@ -501,6 +513,9 @@ export function normalizeSettings(raw: unknown): BoardSettings {
   out.projects = clean(src.projects, new Set<string>());
   const rawMode = (raw as { emptyTaskMode?: unknown }).emptyTaskMode;
   out.emptyTaskMode = rawMode === "exclude" ? "exclude" : "include";
+  const rawFont = (raw as { fontSize?: unknown }).fontSize;
+  out.fontSize = typeof rawFont === "number" && Number.isFinite(rawFont)
+    ? Math.max(12, Math.min(24, Math.round(rawFont))) : DEFAULT_FONT_SIZE;
   out.sortDoneLast = (raw as { sortDoneLast?: unknown }).sortDoneLast === true;
   // 0.2.2: plain boolean, default OFF.
   out.hideCompleted = (raw as { hideCompleted?: unknown }).hideCompleted === true;
@@ -590,6 +605,10 @@ export function normalizeSettings(raw: unknown): BoardSettings {
       seen.add(id);
       const ref: PinnedRef = { id, projectId: pid, line, text: typeof o.text === "string" ? o.text : "" };
       if (kind === "project") ref.kind = kind;
+      if (kind === "task") {
+        const anchor = typeof (o as { anchor?: unknown }).anchor === "string" ? (o as { anchor: string }).anchor : "";
+        if (anchor) ref.anchor = anchor;
+      }
       out.pinned!.push(ref);
     }
   }
@@ -622,7 +641,7 @@ export function setTaskOrder(settings: BoardSettings, id: string, lines: number[
 export function pinTask(settings: BoardSettings, projectId: string, line: number, text: string): boolean {
   if (!settings.pinned) settings.pinned = [];
   if (settings.pinned.some((p) => p.projectId === projectId && p.line === line)) return false;
-  settings.pinned.push({ id: makeId(), projectId, line, text: String(text || "") });
+  settings.pinned.push({ id: makeId(), projectId, line, text: String(text || ""), anchor: String(text || "") });
   return true;
 }
 
@@ -651,6 +670,33 @@ export function unpinProject(settings: BoardSettings, projectId: string): boolea
   const before = settings.pinned.length;
   settings.pinned = settings.pinned.filter((p) => !(p.kind === "project" && p.projectId === projectId));
   return settings.pinned.length !== before;
+}
+
+/**
+ * 0.2.3: a pin stores the original task text as `anchor`. When the source
+ * note gains/loses lines the stored line goes stale; re-locate by exact text
+ * (then trimmed text) within the same project and write the new line back.
+ * `exists(line)` asks the caller whether the stored line still holds a task.
+ */
+export function relocatePinned(
+  settings: BoardSettings,
+  exists: (projectId: string, line: number) => boolean,
+  taskLines: (projectId: string) => Array<{ line: number; text: string }>
+): number {
+  let fixed = 0;
+  for (const p of getPinned(settings)) {
+    if (p.kind === "project" || !p.anchor) continue;
+    if (exists(p.projectId, p.line)) continue;
+    const candidates = taskLines(p.projectId);
+    const want = p.anchor.trim();
+    const hit = candidates.find((c) => c.text.trim() === want)
+      || candidates.find((c) => c.text.trim() === want.replace(/^[-*+]\s+\[[ xX\/?>!-]\]\s*/, "").trim());
+    if (!hit) continue;
+    p.line = hit.line;
+    p.text = hit.text;
+    fixed += 1;
+  }
+  return fixed;
 }
 
 /** 0.1.9: remove a pinned entry by stable id (works for stale refs too). */

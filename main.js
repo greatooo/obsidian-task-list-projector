@@ -446,7 +446,21 @@ function resolveRange(text, sub) {
     hits = heads.filter((h2) => h2.text.toLowerCase() === want.toLowerCase());
   if (!hits.length)
     return { ok: false, error: "heading" };
-  const h = hits[0];
+  const sectionHasTask = (head) => {
+    let stop = n;
+    for (const o of heads) {
+      if (o.line > head.line && o.level <= head.level) {
+        stop = o.line;
+        break;
+      }
+    }
+    for (let i = head.line + 1; i < stop; i += 1) {
+      if (/^\s*[-*+]\s+\[[ xX\/\-?>!]\]/.test(lines[i]))
+        return true;
+    }
+    return false;
+  };
+  const h = hits.find(sectionHasTask) || hits[0];
   let end = n;
   for (const o of heads) {
     if (o.line > h.line && o.level <= h.level) {
@@ -519,9 +533,17 @@ function headingTree(text, noteName) {
   }
   return roots;
 }
-function taskHeadingTree(text, noteName) {
+function taskHeadingTree(text, noteName, excludeEmpty = false) {
   const lines = String(text != null ? text : "").split(/\r?\n/);
   const taskLine = /^\s*[-*+]\s+\[[ xX\/\-?>!]\]/;
+  const countsAsTask = (raw) => {
+    if (!taskLine.test(raw))
+      return false;
+    if (!excludeEmpty)
+      return true;
+    const m = /^\s*[-*+]\s+\[[ xX\/\-?>!]\]\s*(.*)$/.exec(raw);
+    return !!(m && m[1].trim());
+  };
   const nextHeading = (idx) => {
     for (let j = idx + 1; j < lines.length; j += 1) {
       if (/^#{1,6}\s+/.test(lines[j]))
@@ -536,7 +558,7 @@ function taskHeadingTree(text, noteName) {
       const end = nextHeading(n.line);
       let direct = false;
       for (let j = n.line + 1; j < end; j += 1) {
-        if (taskLine.test(lines[j])) {
+        if (countsAsTask(lines[j])) {
           direct = true;
           break;
         }
@@ -569,6 +591,11 @@ function refreshAncestors(ancestors) {
 // model.ts
 var DEFAULT_BAR_DONE = "#6BBDB3";
 var DEFAULT_BAR_TODO = "#FD77F2";
+var DEFAULT_FONT_SIZE = 14;
+function getFontSize(s) {
+  const n = s.fontSize;
+  return typeof n === "number" && Number.isFinite(n) ? Math.max(12, Math.min(24, Math.round(n))) : DEFAULT_FONT_SIZE;
+}
 function normalizeNoteName(raw) {
   let s = String(raw == null ? "" : raw).trim();
   const wiki = /^\[\[([^\]]*)\]\]$/.exec(s);
@@ -608,7 +635,8 @@ function makeSettings() {
     deletedAuto: {},
     refLinks: [],
     barColorDone: DEFAULT_BAR_DONE,
-    barColorTodo: DEFAULT_BAR_TODO
+    barColorTodo: DEFAULT_BAR_TODO,
+    fontSize: DEFAULT_FONT_SIZE
   };
 }
 function parseBarRgb(raw) {
@@ -895,6 +923,8 @@ function normalizeSettings(raw) {
   out.projects = clean(src.projects, /* @__PURE__ */ new Set());
   const rawMode = raw.emptyTaskMode;
   out.emptyTaskMode = rawMode === "exclude" ? "exclude" : "include";
+  const rawFont = raw.fontSize;
+  out.fontSize = typeof rawFont === "number" && Number.isFinite(rawFont) ? Math.max(12, Math.min(24, Math.round(rawFont))) : DEFAULT_FONT_SIZE;
   out.sortDoneLast = raw.sortDoneLast === true;
   out.hideCompleted = raw.hideCompleted === true;
   out.expandHeadings = raw.expandHeadings === true;
@@ -984,6 +1014,11 @@ function normalizeSettings(raw) {
       const ref = { id, projectId: pid, line: line2, text: typeof o.text === "string" ? o.text : "" };
       if (kind === "project")
         ref.kind = kind;
+      if (kind === "task") {
+        const anchor = typeof o.anchor === "string" ? o.anchor : "";
+        if (anchor)
+          ref.anchor = anchor;
+      }
       out.pinned.push(ref);
     }
   }
@@ -1010,7 +1045,7 @@ function pinTask(settings, projectId, line2, text) {
     settings.pinned = [];
   if (settings.pinned.some((p) => p.projectId === projectId && p.line === line2))
     return false;
-  settings.pinned.push({ id: makeId(), projectId, line: line2, text: String(text || "") });
+  settings.pinned.push({ id: makeId(), projectId, line: line2, text: String(text || ""), anchor: String(text || "") });
   return true;
 }
 function unpinTask(settings, projectId, line2) {
@@ -1039,6 +1074,24 @@ function unpinProject(settings, projectId) {
   const before = settings.pinned.length;
   settings.pinned = settings.pinned.filter((p) => !(p.kind === "project" && p.projectId === projectId));
   return settings.pinned.length !== before;
+}
+function relocatePinned(settings, exists, taskLines) {
+  let fixed = 0;
+  for (const p of getPinned(settings)) {
+    if (p.kind === "project" || !p.anchor)
+      continue;
+    if (exists(p.projectId, p.line))
+      continue;
+    const candidates = taskLines(p.projectId);
+    const want = p.anchor.trim();
+    const hit = candidates.find((c) => c.text.trim() === want) || candidates.find((c) => c.text.trim() === want.replace(/^[-*+]\s+\[[ xX\/?>!-]\]\s*/, "").trim());
+    if (!hit)
+      continue;
+    p.line = hit.line;
+    p.text = hit.text;
+    fixed += 1;
+  }
+  return fixed;
 }
 function unpinById(settings, id) {
   if (!settings.pinned)
@@ -1292,6 +1345,7 @@ function serializeMirror(settings) {
   });
   const pinned = getPinned(settings).map((p) => ({
     id: p.projectId,
+    pinId: p.id,
     link: "",
     indent: 0,
     text: p.text || "",
@@ -1309,7 +1363,7 @@ function serializeMirror(settings) {
   if (!pinned.length)
     out.push("（无）");
   for (const p of pinned) {
-    out.push("- 原项目 `" + p.id + "` · " + (p.isProject ? "子项目" : "行 " + (p.at + 1)) + " · " + (p.text || "（任务文本缺失）"));
+    out.push("- 原项目 `" + p.id + "` · " + (p.isProject ? "子项目" : "行 " + (p.at + 1)) + " · " + (p.text || "（任务文本缺失）") + " <!-- tlp:id=" + (p.pinId || p.id) + " -->");
   }
   out.push("", "## 当前项目");
   if (!cur.length)
@@ -1342,6 +1396,7 @@ function serializeMirror(settings) {
   out.push("- 已删除任务不再显示：" + (settings.hideDeleted !== false ? "开" : "关"));
   out.push("- 自动排序：未完成优先：" + (settings.sortDoneLast ? "开" : "关") + (settings.hideCompleted ? "（被隐藏已完成任务停用）" : ""));
   out.push("- 隐藏已完成任务：" + (settings.hideCompleted ? "开" : "关"));
+  out.push("- 看板字体大小：" + (typeof settings.fontSize === "number" ? settings.fontSize : 14) + "px");
   out.push("- 已完成颜色：" + getBarColorDone(settings));
   out.push("- 未完成颜色：" + getBarColorTodo(settings));
   out.push("");
@@ -2081,6 +2136,7 @@ var BoardView = class extends import_obsidian.ItemView {
     el.empty();
     el.addClass("tlb-view");
     applyBarColors(el, this.plugin.settings);
+    el.style.setProperty("--tlb-font-size", getFontSize(this.plugin.settings) + "px");
     const bar = el.createDiv({ cls: "tlb-toolbar" });
     const add = bar.createEl("button", { cls: "tlb-btn", text: "＋ 添加项目" });
     add.onclick = () => this.editProject(null, null);
@@ -2354,6 +2410,7 @@ var BoardView = class extends import_obsidian.ItemView {
       return;
     }
     const hits = [];
+    const seenTasks = /* @__PURE__ */ new Set();
     const walk = async (list) => {
       for (const item of list) {
         const name = displayName(item);
@@ -2369,6 +2426,10 @@ var BoardView = class extends import_obsidian.ItemView {
             const notes = (f.task.notes || []).join(" ");
             const hay = (f.task.text + " " + notes + " " + pv.file.basename).toLowerCase();
             if (hay.includes(q)) {
+              const key = (pv.file ? pv.file.path : "link:" + item.link) + "#" + f.task.line + "#" + f.task.text;
+              if (seenTasks.has(key))
+                continue;
+              seenTasks.add(key);
               hits.push({
                 kind: "task",
                 label: f.task.text || "（空清单项）",
@@ -2458,7 +2519,12 @@ var BoardView = class extends import_obsidian.ItemView {
     if (changed)
       await this.plugin.save();
     await this.render();
-    const target = byData(this.contentEl, '.tlb-task-row[data-project="' + id + '"]', "line", line2);
+    let target = byData(this.contentEl, '.tlb-task-row[data-project="' + id + '"]', "line", line2);
+    if (!target) {
+      const sameLine = Array.from(this.contentEl.querySelectorAll(".tlb-task-row")).find((el) => el.dataset.line === String(line2));
+      if (sameLine)
+        target = sameLine;
+    }
     if (!target) {
       new import_obsidian.Notice("已展开项目；该任务行可能已被移动或删除");
       return;
@@ -2648,6 +2714,25 @@ var BoardView = class extends import_obsidian.ItemView {
     return this.expanded.size > 0;
   }
   async drawPinned(tbody) {
+    const relocated = relocatePinned(this.plugin.settings, (pid, line2) => {
+      const pv = this.previews.get(pid);
+      return !!pv && !!locateTask(pv.tasks, line2);
+    }, (pid) => {
+      const pv = this.previews.get(pid);
+      if (!pv)
+        return [];
+      const out = [];
+      const walk = (list) => {
+        for (const t of list) {
+          out.push({ line: t.line, text: t.text });
+          walk(t.children);
+        }
+      };
+      walk(pv.tasks);
+      return out;
+    });
+    if (relocated)
+      void this.plugin.save();
     const refs = getPinned(this.plugin.settings);
     if (!refs.length)
       return;
@@ -2822,7 +2907,12 @@ var BoardView = class extends import_obsidian.ItemView {
     }
     this.openPreview(ref.projectId);
     await this.render();
-    const target = byData(this.contentEl, '.tlb-task-row[data-project="' + ref.projectId + '"]', "line", ref.line);
+    let target = byData(this.contentEl, '.tlb-task-row[data-project="' + ref.projectId + '"]', "line", ref.line);
+    if (!target) {
+      const sameLine = Array.from(this.contentEl.querySelectorAll(".tlb-task-row")).find((el) => el.dataset.line === String(ref.line));
+      if (sameLine)
+        target = sameLine;
+    }
     if (target) {
       target.addClass("tlb-task-flash");
       if (typeof target.scrollIntoView === "function")
@@ -3275,7 +3365,7 @@ async function expandHeadingsFor(app, settings, item) {
   } catch (_e) {
     return;
   }
-  const tree = taskHeadingTree(text, file.basename);
+  const tree = taskHeadingTree(text, file.basename, getEmptyTaskMode(settings) === "exclude");
   const build = (nodes) => nodes.map((n) => {
     const child = newProject(n.title, n.link, true);
     child.children = build(n.children);
@@ -3313,7 +3403,7 @@ async function rederiveHeadingChildren(app, item, settings) {
     }
     return out;
   };
-  const fresh = pruneMemory(build(taskHeadingTree(text, file.basename)), []);
+  const fresh = pruneMemory(build(taskHeadingTree(text, file.basename, getEmptyTaskMode(settings) === "exclude")), []);
   const oldAuto = item.children.filter((c) => c.auto);
   const sameShape = (a, b) => a.length === b.length && a.every((x, i) => x.name === b[i].name && x.link === b[i].link && sameShape(x.children, b[i].children.filter((c) => c.auto)));
   if (sameShape(fresh, oldAuto))
@@ -3452,6 +3542,34 @@ var TaskListSettingTab = class extends import_obsidian.PluginSettingTab {
     containerEl.createEl("p", {
       cls: "tlb-hint",
       text: "项目与子项目在此手工添加；表格视图里也能增删和改显示名。任务数量由插件自动从关联笔记统计。"
+    });
+    let fontSizeInput = null;
+    let fontSizeSlider = null;
+    const applyFontSize = async (raw) => {
+      const n = Math.max(12, Math.min(24, Math.round(Number(raw) || 14)));
+      this.plugin.settings.fontSize = n;
+      if (fontSizeInput)
+        fontSizeInput.value = String(n);
+      if (fontSizeSlider)
+        fontSizeSlider.value = String(n);
+      await this.plugin.save();
+      await this.plugin.refreshViews();
+    };
+    const fontSetting = new import_obsidian.Setting(containerEl).setName("看板字体大小").setDesc("拖动滑条或直接输入数字（12–24 px），两处同步；改完立即生效。");
+    fontSetting.addSlider((s2) => {
+      s2.setLimits(12, 24, 1);
+      s2.setValue(getFontSize(this.plugin.settings));
+      s2.setDynamicTooltip();
+      s2.onChange((v) => void applyFontSize(v));
+      fontSizeSlider = s2.sliderEl;
+      return s2;
+    });
+    fontSetting.addText((t) => {
+      t.setPlaceholder("14");
+      t.setValue(String(getFontSize(this.plugin.settings)));
+      t.onChange((v) => void applyFontSize(v));
+      fontSizeInput = t.inputEl;
+      return t;
     });
     new import_obsidian.Setting(containerEl).setName("空清单项处理").setDesc("内容为空的任务（如 - [ ] 后没有文字）：识别后纳入可点击填写，或识别后不纳入统计与预览。").addDropdown((d) => {
       d.addOption("include", "识别后纳入（可编辑）");

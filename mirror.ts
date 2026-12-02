@@ -36,6 +36,7 @@ export interface MirrorData {
   retentionDays: number;
   colorDone?: string;
   colorTodo?: string;
+  fontSize?: number;
 }
 
 function rows(list: ProjectItem[], depth: number, out: MirrorRow[]): void {
@@ -82,8 +83,9 @@ export function serializeMirror(settings: BoardSettings): string {
     rows([d.item], 0, o);
     return { ...o[0], at: d.at };
   });
-  const pinned: Array<MirrorRow & { isProject?: boolean }> = getPinned(settings).map((p) => ({
-    id: p.projectId,
+  const pinned: Array<MirrorRow & { pinId?: string; isProject?: boolean }> = getPinned(settings).map((p) => ({
+    id: p.projectId,      // projectId for the human-readable "原项目" part
+    pinId: p.id,          // 0.2.3: pin identity goes in tlp:id
     link: "",
     indent: 0,
     text: p.text || "",
@@ -100,7 +102,10 @@ export function serializeMirror(settings: BoardSettings): string {
   ];
   if (!pinned.length) out.push("（无）");
   for (const p of pinned) {
-    out.push("- 原项目 `" + p.id + "` · " + (p.isProject ? "子项目" : "行 " + (p.at + 1)) + " · " + (p.text || "（任务文本缺失）"));
+    // 0.2.3: give each pin a stable tlp:id so the mirror can restore it on
+    // another device. p.id is the pin's own id; text carries the task anchor.
+    out.push("- 原项目 `" + p.id + "` · " + (p.isProject ? "子项目" : "行 " + (p.at + 1)) + " · " + (p.text || "（任务文本缺失）")
+      + " <!-- tlp:id=" + (p.pinId || p.id) + " -->");
   }
   out.push("", "## 当前项目");
   if (!cur.length) out.push("（无）");
@@ -126,6 +131,7 @@ export function serializeMirror(settings: BoardSettings): string {
   out.push("- 已删除任务不再显示：" + (settings.hideDeleted !== false ? "开" : "关"));
   out.push("- 自动排序：未完成优先：" + (settings.sortDoneLast ? "开" : "关") + (settings.hideCompleted ? "（被隐藏已完成任务停用）" : ""));
   out.push("- 隐藏已完成任务：" + (settings.hideCompleted ? "开" : "关"));
+  out.push("- 看板字体大小：" + (typeof settings.fontSize === "number" ? settings.fontSize : 14) + "px");
   out.push("- 已完成颜色：" + getBarColorDone(settings));
   out.push("- 未完成颜色：" + getBarColorTodo(settings));
   out.push("");
@@ -149,6 +155,8 @@ export function parseMirror(text: string): MirrorData {
       if (cm) out.colorDone = cm[1];
       const tm = /未完成颜色[:：]\s*(\S+)/.exec(raw);
       if (tm) out.colorTodo = tm[1];
+      const fm = /看板字体大小[:：]\s*(\d+(?:\.\d+)?)\s*px/.exec(raw);
+      if (fm) out.fontSize = Math.max(12, Math.min(24, Math.round(Number(fm[1]))));
     }
     const idm = ID_MARK.exec(raw);
     if (!idm) continue;
@@ -160,7 +168,17 @@ export function parseMirror(text: string): MirrorData {
       text: "",
       at: 0,
     };
-    if (section.indexOf("当前项目") >= 0) out.current.push(row);
+    if (section.indexOf("置顶项目") >= 0) {
+      // 0.2.3: `- 原项目 `<pid>` · 行 N · <anchor> <!-- tlp:id=... -->`
+      const pm = /原项目\s+`([^`]+)`\s*·\s*(子项目|行\s*(\d+))\s*·\s*(.*)$/.exec(raw);
+      out.pinned.push({
+        id: idm[1],
+        link: pm ? pm[1] : "", // reused: link field carries the original project id
+        indent: pm && pm[2] === "子项目" ? -1 : 0,
+        text: pm ? pm[4].replace(/\s*<!--\s*tlp:id=.*$/, "").trim() : "",
+        at: pm && pm[3] ? Number(pm[3]) - 1 : 0,
+      });
+    } else if (section.indexOf("当前项目") >= 0) out.current.push(row);
     else if (section.indexOf("存档项目") >= 0) out.archived.push(row);
     else if (section.indexOf("已删除项目") >= 0) out.deleted.push(row);
     else if (section.indexOf("标题拆分前状态") >= 0) out.headingBefore.push(row);
@@ -218,6 +236,20 @@ export function applyMirror(settings: BoardSettings, text: string): string[] {
   apply(data.current, [settings.projects]);
   apply(data.archived, getArchived(settings));
   apply(data.deleted, getDeleted(settings).map((d) => [d.item]));
+  // 0.2.3: restore pins that exist in the mirror but not locally (e.g. a
+  // device whose data.json was lost). Never overwrite an existing pin.
+  const localPins = getPinned(settings);
+  const localIds = new Set(localPins.map((p) => p.id));
+  for (const row of data.pinned) {
+    if (!row.link || localIds.has(row.id)) continue;
+    const isProject = row.indent < 0;
+    settings.pinned = settings.pinned || [];
+    settings.pinned.push(isProject
+      ? { id: row.id, projectId: row.link, line: -1, text: row.text, kind: "project" }
+      : { id: row.id, projectId: row.link, line: Math.max(0, row.at), text: row.text, anchor: row.text });
+    localIds.add(row.id);
+    changes.push("置顶已恢复 " + row.text);
+  }
   // The pre-expansion snapshot is a backup: restore it only when absent.
   if (!settings.headingBefore && data.headingBefore.length) {
     settings.headingBefore = rebuildTree(data.headingBefore);
@@ -231,6 +263,10 @@ export function applyMirror(settings: BoardSettings, text: string): string[] {
   if (done && done !== getBarColorDone(settings)) {
     settings.barColorDone = done;
     changes.push("已完成颜色 " + done);
+  }
+  if (typeof data.fontSize === "number" && data.fontSize !== settings.fontSize) {
+    settings.fontSize = data.fontSize;
+    changes.push("字体大小 " + data.fontSize + "px");
   }
   const todo = normalizeBarColor(data.colorTodo, "");
   if (todo && todo !== getBarColorTodo(settings)) {

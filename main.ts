@@ -83,11 +83,13 @@ import {
   normalizeSettings,
   pinProject,
   pinTask,
+  getFontSize,
   pruneDeleted,
   removeProject,
   renameLinkedNotes,
   reorder,
   reorderPinned,
+  relocatePinned,
   restoreArchived,
   restoreBeforeHeadings,
   restoreDeleted,
@@ -953,6 +955,8 @@ class BoardView extends ItemView {
     el.empty();
     el.addClass("tlb-view");
     applyBarColors(el, this.plugin.settings);
+    // 0.2.3: board-level font size; CSS uses var(--tlb-font-size, 14px).
+    el.style.setProperty("--tlb-font-size", getFontSize(this.plugin.settings) + "px");
 
     const bar = el.createDiv({ cls: "tlb-toolbar" });
     const add = bar.createEl("button", { cls: "tlb-btn", text: "＋ 添加项目" });
@@ -1265,6 +1269,10 @@ class BoardView extends ItemView {
       kind: "project" | "task"; label: string; detail: string;
       projectId: string; line: number; task: PreviewTask | null;
     }> = [];
+    // 0.2.3: de-duplicate task hits by note + source line + text. The same
+    // task reached via several projects (or a parent aggregate) used to show
+    // up as multiple identical results.
+    const seenTasks = new Set<string>();
     const walk = async (list: ProjectItem[]): Promise<void> => {
       for (const item of list) {
         const name = displayName(item);
@@ -1280,6 +1288,9 @@ class BoardView extends ItemView {
             const notes = (f.task.notes || []).join(" ");
             const hay = (f.task.text + " " + notes + " " + pv.file.basename).toLowerCase();
             if (hay.includes(q)) {
+              const key = (pv.file ? pv.file.path : "link:" + item.link) + "#" + f.task.line + "#" + f.task.text;
+              if (seenTasks.has(key)) continue;
+              seenTasks.add(key);
               hits.push({
                 kind: "task",
                 label: f.task.text || "（空清单项）",
@@ -1361,7 +1372,15 @@ class BoardView extends ItemView {
     this.openPreview(id);
     if (changed) await this.plugin.save();
     await this.render();
-    const target = byData(this.contentEl, '.tlb-task-row[data-project="' + id + '"]', "line", line);
+    let target = byData(this.contentEl, '.tlb-task-row[data-project="' + id + '"]', "line", line);
+    if (!target) {
+      // 0.2.3: an aggregate panel tags rows with the SOURCE project id, which
+      // differs from the board project clicked in search. Fall back to any
+      // task row at the same source line before declaring it stale.
+      const sameLine = Array.from(this.contentEl.querySelectorAll(".tlb-task-row"))
+        .find((el) => (el as HTMLElement).dataset.line === String(line)) as HTMLElement | undefined;
+      if (sameLine) target = sameLine;
+    }
     if (!target) { new Notice("已展开项目；该任务行可能已被移动或删除"); return; }
     target.addClass("tlb-task-flash");
     if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" });
@@ -1576,6 +1595,27 @@ class BoardView extends ItemView {
 
   /** 0.0.9 / 0.1.6: pinned tasks AND subprojects, reorderable by drag. */
   private async drawPinned(tbody: HTMLTableSectionElement): Promise<void> {
+    // 0.2.3: source-line shifts must not silently kill pins. Re-locate by the
+    // stored task text (anchor) inside the same project and persist the new
+    // line once, so stale pins recover and stay recovered across devices.
+    const relocated = relocatePinned(
+      this.plugin.settings,
+      (pid, line) => {
+        const pv = this.previews.get(pid);
+        return !!pv && !!locateTask(pv.tasks, line);
+      },
+      (pid) => {
+        const pv = this.previews.get(pid);
+        if (!pv) return [];
+        const out: Array<{ line: number; text: string }> = [];
+        const walk = (list: PreviewTask[]): void => {
+          for (const t of list) { out.push({ line: t.line, text: t.text }); walk(t.children); }
+        };
+        walk(pv.tasks);
+        return out;
+      }
+    );
+    if (relocated) void this.plugin.save();
     const refs = getPinned(this.plugin.settings);
     if (!refs.length) return;
     type Entry =
@@ -1732,7 +1772,12 @@ class BoardView extends ItemView {
     }
     this.openPreview(ref.projectId);
     await this.render();
-    const target = byData(this.contentEl, '.tlb-task-row[data-project="' + ref.projectId + '"]', "line", ref.line);
+    let target = byData(this.contentEl, '.tlb-task-row[data-project="' + ref.projectId + '"]', "line", ref.line);
+    if (!target) {
+      const sameLine = Array.from(this.contentEl.querySelectorAll(".tlb-task-row"))
+        .find((el) => (el as HTMLElement).dataset.line === String(ref.line)) as HTMLElement | undefined;
+      if (sameLine) target = sameLine;
+    }
     if (target) {
       target.addClass("tlb-task-flash");
       if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" });
@@ -2267,7 +2312,7 @@ async function expandHeadingsFor(app: App, settings: BoardSettings, item: Projec
   // holds checklist tasks; taskless levels are skipped (their derived
   // descendants lift up), so `#`(empty) -> `##`(tasks) yields ## children and
   // `###`(empty) -> `####`(tasks) chains 二级 -> 四级 directly.
-  const tree = taskHeadingTree(text, file.basename);
+  const tree = taskHeadingTree(text, file.basename, getEmptyTaskMode(settings) === "exclude");
   const build = (nodes: ReturnType<typeof headingTree>): ProjectItem[] => nodes.map((n) => {
     const child = newProject(n.title, n.link, true);
     child.children = build(n.children);
@@ -2311,7 +2356,7 @@ async function rederiveHeadingChildren(app: App, item: ProjectItem, settings?: B
     }
     return out;
   };
-  const fresh = pruneMemory(build(taskHeadingTree(text, file.basename)), []);
+  const fresh = pruneMemory(build(taskHeadingTree(text, file.basename, getEmptyTaskMode(settings) === "exclude")), []);
   const oldAuto = item.children.filter((c) => c.auto);
   const sameShape = (a: ProjectItem[], b: ProjectItem[]): boolean =>
     a.length === b.length && a.every((x, i) =>
@@ -2478,6 +2523,36 @@ class TaskListSettingTab extends PluginSettingTab {
     containerEl.createEl("p", {
       cls: "tlb-hint",
       text: "项目与子项目在此手工添加；表格视图里也能增删和改显示名。任务数量由插件自动从关联笔记统计。",
+    });
+
+    // 0.2.3: font size — slider and numeric field stay in sync.
+    let fontSizeInput: HTMLInputElement | null = null;
+    let fontSizeSlider: HTMLInputElement | null = null;
+    const applyFontSize = async (raw: unknown): Promise<void> => {
+      const n = Math.max(12, Math.min(24, Math.round(Number(raw) || 14)));
+      this.plugin.settings.fontSize = n;
+      if (fontSizeInput) fontSizeInput.value = String(n);
+      if (fontSizeSlider) fontSizeSlider.value = String(n);
+      await this.plugin.save();
+      await this.plugin.refreshViews();
+    };
+    const fontSetting = new Setting(containerEl)
+      .setName("看板字体大小")
+      .setDesc("拖动滑条或直接输入数字（12–24 px），两处同步；改完立即生效。");
+    fontSetting.addSlider((s) => {
+      s.setLimits(12, 24, 1);
+      s.setValue(getFontSize(this.plugin.settings));
+      s.setDynamicTooltip();
+      s.onChange((v) => void applyFontSize(v));
+      fontSizeSlider = (s as unknown as { sliderEl: HTMLInputElement }).sliderEl;
+      return s;
+    });
+    fontSetting.addText((t) => {
+      t.setPlaceholder("14");
+      t.setValue(String(getFontSize(this.plugin.settings)));
+      t.onChange((v) => void applyFontSize(v));
+      fontSizeInput = t.inputEl;
+      return t;
     });
 
     new Setting(containerEl)
