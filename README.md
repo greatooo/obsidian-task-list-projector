@@ -7,6 +7,11 @@ Obsidian 插件：把散落在多篇笔记里的清单任务，投影到一张 B
 - 当前版本：**0.2.3**（见 [`manifest.json`](manifest.json) / [`versions.json`](versions.json)）
 - 最低 Obsidian 版本：1.8.7
 
+<!-- KEEP: 用户指定长期保留的看板截图；更新 README 时请勿删除本段。 -->
+![Task List Projector 看板：置顶汇总、层级项目树、任务面板与双色进度条](docs/task-list-projector-board.png)
+
+> 截图：置顶汇总、层级项目树与任务面板；搜索/分页、双色进度条、任务跳转入口均在同一看板中。
+
 ## 功能
 
 - **手工项目树**：在插件设置里添加项目 / 子项目，每个项目可关联一篇笔记、某个标题或某个块；多个 `[[笔记]]` 无分隔写法会自动建成多个子项。
