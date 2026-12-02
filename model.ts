@@ -31,6 +31,21 @@ export interface PinnedRef {
   kind?: "task" | "project";
 }
 
+/**
+ * 0.2.1: a virtual "关联" entry attached BELOW a project / sub-project row
+ * or a task row. Like a pinned ref it never touches the source note, but it
+ * has no checkbox: it can only be deleted or Ctrl+clicked to jump.
+ */
+export interface RefLink {
+  id: string;
+  /** Anchor: a project id, or "<projectId>:<line>" for a task row. */
+  anchor: string;
+  /** [[note]] / [[note#heading]] / [[note#^block]] target. */
+  link: string;
+  /** Fallback display text. */
+  text: string;
+}
+
 /** 0.1.4: default progress-bar colours: rgb(107,189,179) / rgb(253,119,242). */
 export const DEFAULT_BAR_DONE = "#6BBDB3";
 export const DEFAULT_BAR_TODO = "#FD77F2";
@@ -43,6 +58,8 @@ export interface BoardSettings {
   emptyTaskMode?: EmptyTaskMode;
   /** Show unfinished tasks first, group finished ones last. Default false. */
   sortDoneLast?: boolean;
+  /** 0.2.2: hide completed task rows everywhere; only pending tasks show. */
+  hideCompleted?: boolean;
   /** 0.0.9: expand a whole-note child into nested markdown-heading children. */
   expandHeadings?: boolean;
   /** 0.0.9: tasks repeated in the pinned summary. */
@@ -69,6 +86,26 @@ export interface BoardSettings {
   exclusiveExpand?: boolean;
   /** 0.1.8: ON hides the parent's merged task pane (only sub-projects show). Default false. */
   noAggregateChildren?: boolean;
+  /**
+   * 0.2.1: when a project's linked-note wikilink is removed in the edit
+   * dialog, derived auto children of that note are deleted as well. Default false.
+   */
+  deleteChildrenOnLinkRemove?: boolean;
+  /**
+   * 0.2.1: once an auto heading child (or its subtree) is deleted by hand it
+   * is remembered per top project and not re-derived on refresh. Toggle OFF
+   * to let a refresh / reload bring remembered items back.
+   */
+  hideDeleted?: boolean;
+  /**
+   * 0.2.1: manually deleted derived-heading chains, keyed by the derivation
+   * root's project id. Each value is a list of link chains joined by "|"
+   * (e.g. "[[n#二级]]|[[n#四级]]"). Per-parent memory: deleting under one
+   * project never hides the same heading under another project.
+   */
+  deletedAuto?: Record<string, string[]>;
+  /** 0.2.1: virtual 关联 rows anchored under projects / tasks. */
+  refLinks?: RefLink[];
   /** 0.1.4: progress-bar colours from the settings colour pickers. */
   barColorDone?: string;
   barColorTodo?: string;
@@ -102,6 +139,7 @@ export function makeSettings(): BoardSettings {
     taskOrder: {},
     emptyTaskMode: "include",
     sortDoneLast: false,
+    hideCompleted: false,
     expandHeadings: false,
     pinned: [],
     headingBefore: null,
@@ -115,6 +153,10 @@ export function makeSettings(): BoardSettings {
     syncMinutes: 30,
     exclusiveExpand: false,
     noAggregateChildren: false,
+    deleteChildrenOnLinkRemove: false,
+    hideDeleted: true,
+    deletedAuto: {},
+    refLinks: [],
     barColorDone: DEFAULT_BAR_DONE,
     barColorTodo: DEFAULT_BAR_TODO,
   };
@@ -173,6 +215,11 @@ export function getSortDoneLast(s: BoardSettings): boolean {
   return s.sortDoneLast === true;
 }
 
+/** 0.2.2: only pending (unchecked) tasks are drawn; done rows are hidden. */
+export function getHideCompleted(s: BoardSettings): boolean {
+  return s.hideCompleted === true;
+}
+
 export function getExpandHeadings(s: BoardSettings): boolean {
   return s.expandHeadings === true;
 }
@@ -189,6 +236,117 @@ export function getExclusiveExpand(s: BoardSettings): boolean {
 /** 0.1.8: hide the parent's merged pane so only sub-projects show. */
 export function getNoAggregateChildren(s: BoardSettings): boolean {
   return s.noAggregateChildren === true;
+}
+
+/** 0.2.1: removing a project's note link also deletes its derived children. */
+export function getDeleteChildrenOnLinkRemove(s: BoardSettings): boolean {
+  return s.deleteChildrenOnLinkRemove === true;
+}
+
+/** 0.2.1: apply the manual-deletion memory when deriving / displaying. */
+export function getHideDeleted(s: BoardSettings): boolean {
+  return s.hideDeleted !== false; // default ON
+}
+
+/** Strip a wikilink to its bare note path (no #heading / ^block / |alias). */
+export function noteTargetOf(link: string): string {
+  const m = /\[\[([^\]]+)\]\]/.exec(String(link || ""));
+  const inner = m ? m[1] : String(link || "");
+  const noAlias = inner.split("|")[0];
+  const noSub = noAlias.split("#")[0].trim();
+  return stripMd(noSub);
+}
+
+/** Note targets referenced by a (possibly multi-link) link string. */
+export function noteTargetsOf(link: string): Set<string> {
+  const out = new Set<string>();
+  const re = /\[\[([^\]]+)\]\]/g;
+  let m: RegExpExecArray | null;
+  const s = String(link || "");
+  while ((m = re.exec(s)) !== null) {
+    const t = noteTargetOf("[[" + m[1] + "]]");
+    if (t) out.add(t);
+  }
+  return out;
+}
+
+function deletedAutoMap(s: BoardSettings): Record<string, string[]> {
+  if (!s.deletedAuto || typeof s.deletedAuto !== "object") s.deletedAuto = {};
+  return s.deletedAuto;
+}
+
+/** 0.2.1: remember a deleted derived chain under its derivation root. */
+export function rememberAutoDeletion(s: BoardSettings, rootId: string, chain: string[]): boolean {
+  if (!rootId || !chain.length) return false;
+  const key = chain.join("|");
+  const map = deletedAutoMap(s);
+  const list = map[rootId] || (map[rootId] = []);
+  if (list.indexOf(key) >= 0) return false;
+  list.push(key);
+  return true;
+}
+
+/** 0.2.1: a manual re-add clears the matching remembered chain. */
+export function forgetAutoDeletion(s: BoardSettings, rootId: string, chain: string[]): boolean {
+  if (!rootId || !chain.length) return false;
+  const key = chain.join("|");
+  const map = deletedAutoMap(s);
+  const list = map[rootId];
+  if (!list) return false;
+  const at = list.indexOf(key);
+  if (at < 0) return false;
+  list.splice(at, 1);
+  if (!list.length) delete map[rootId];
+  return true;
+}
+
+/** True when `chain` (root-internal link path) is remembered as deleted. */
+export function isAutoDeleted(s: BoardSettings, rootId: string, chain: string[]): boolean {
+  const list = s.deletedAuto && s.deletedAuto[rootId];
+  if (!list || !list.length) return false;
+  return list.indexOf(chain.join("|")) >= 0;
+}
+
+/** Chains remembered under a derivation root (for the merge/rederive pass). */
+export function autoDeletedChains(s: BoardSettings, rootId: string): string[] {
+  const list = s.deletedAuto && s.deletedAuto[rootId];
+  return Array.isArray(list) ? list.slice() : [];
+}
+
+// ------------------------------------------------------------------ //
+// 0.2.1 — virtual 关联 rows (attached links, jump-only)
+// ------------------------------------------------------------------ //
+
+export function getRefLinks(s: BoardSettings): RefLink[] {
+  return Array.isArray(s.refLinks) ? s.refLinks : [];
+}
+
+/** Attach a link row under a project ("<id>") or a task ("<id>:<line>"). */
+export function addRefLink(s: BoardSettings, anchor: string, link: string, text: string): RefLink | null {
+  if (!anchor || !String(link || "").trim()) return null;
+  if (!s.refLinks) s.refLinks = [];
+  const ref: RefLink = { id: makeId(), anchor, link: String(link).trim(), text: String(text || "") };
+  s.refLinks.push(ref);
+  return ref;
+}
+
+export function removeRefLink(s: BoardSettings, id: string): boolean {
+  if (!s.refLinks) return false;
+  const before = s.refLinks.length;
+  s.refLinks = s.refLinks.filter((r) => r.id !== id);
+  return s.refLinks.length !== before;
+}
+
+/** Drop refLinks whose anchor project no longer exists (kept data clean). */
+export function pruneRefLinks(s: BoardSettings, alive: (projectId: string) => boolean): number {
+  if (!s.refLinks) return 0;
+  const keep = s.refLinks.filter((r) => {
+    const pid = String(r.anchor || "").split(":")[0];
+    return alive(pid);
+  });
+  const dropped = s.refLinks.length - keep.length;
+  s.refLinks = keep;
+  return dropped;
 }
 
 let counter = 0;
@@ -344,6 +502,8 @@ export function normalizeSettings(raw: unknown): BoardSettings {
   const rawMode = (raw as { emptyTaskMode?: unknown }).emptyTaskMode;
   out.emptyTaskMode = rawMode === "exclude" ? "exclude" : "include";
   out.sortDoneLast = (raw as { sortDoneLast?: unknown }).sortDoneLast === true;
+  // 0.2.2: plain boolean, default OFF.
+  out.hideCompleted = (raw as { hideCompleted?: unknown }).hideCompleted === true;
   out.expandHeadings = (raw as { expandHeadings?: unknown }).expandHeadings === true;
   const seenOther = new Set<string>();
   const rawBefore = (raw as { headingBefore?: unknown }).headingBefore;
@@ -386,6 +546,33 @@ export function normalizeSettings(raw: unknown): BoardSettings {
   // the new noAggregateChildren flag starts off (merged pane still shows).
   const noAgg = (raw as { noAggregateChildren?: unknown }).noAggregateChildren;
   out.noAggregateChildren = noAgg === true;
+  // 0.2.1: both flags are plain booleans; hideDeleted defaults ON.
+  const delOnRemove = (raw as { deleteChildrenOnLinkRemove?: unknown }).deleteChildrenOnLinkRemove;
+  out.deleteChildrenOnLinkRemove = delOnRemove === true;
+  const hideDel = (raw as { hideDeleted?: unknown }).hideDeleted;
+  out.hideDeleted = hideDel !== false;
+  const rawDeletedAuto = (raw as { deletedAuto?: unknown }).deletedAuto;
+  if (rawDeletedAuto && typeof rawDeletedAuto === "object") {
+    for (const [key, value] of Object.entries(rawDeletedAuto as Record<string, unknown>)) {
+      if (Array.isArray(value)) {
+        out.deletedAuto![key] = value.filter((v) => typeof v === "string" && v.trim());
+      }
+    }
+  }
+  const rawRefLinks = (raw as { refLinks?: unknown }).refLinks;
+  if (Array.isArray(rawRefLinks)) {
+    for (const v of rawRefLinks) {
+      if (!v || typeof v !== "object") continue;
+      const o = v as Partial<RefLink>;
+      if (!o.anchor || !o.link) continue;
+      out.refLinks!.push({
+        id: typeof o.id === "string" && o.id ? o.id : makeId(),
+        anchor: String(o.anchor),
+        link: String(o.link),
+        text: typeof o.text === "string" ? o.text : "",
+      });
+    }
+  }
   out.barColorDone = normalizeBarColor((raw as { barColorDone?: unknown }).barColorDone, DEFAULT_BAR_DONE);
   out.barColorTodo = normalizeBarColor((raw as { barColorTodo?: unknown }).barColorTodo, DEFAULT_BAR_TODO);
   const rawPinned = (raw as { pinned?: unknown }).pinned;
