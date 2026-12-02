@@ -122,6 +122,10 @@ export function serializeMirror(settings: BoardSettings): string {
   out.push("- 标题拆分为嵌套子项：" + (settings.expandHeadings ? "开" : "关"));
   out.push("- 非展即收：" + (settings.exclusiveExpand ? "开" : "关"));
   out.push("- 父级不汇总全部子任务：" + (settings.noAggregateChildren ? "开" : "关"));
+  out.push("- 删除关联笔记双链后对应子项目删除：" + (settings.deleteChildrenOnLinkRemove ? "开" : "关"));
+  out.push("- 已删除任务不再显示：" + (settings.hideDeleted !== false ? "开" : "关"));
+  out.push("- 自动排序：未完成优先：" + (settings.sortDoneLast ? "开" : "关") + (settings.hideCompleted ? "（被隐藏已完成任务停用）" : ""));
+  out.push("- 隐藏已完成任务：" + (settings.hideCompleted ? "开" : "关"));
   out.push("- 已完成颜色：" + getBarColorDone(settings));
   out.push("- 未完成颜色：" + getBarColorTodo(settings));
   out.push("");
