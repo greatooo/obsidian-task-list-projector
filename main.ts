@@ -40,6 +40,7 @@ import {
   EmptyTaskMode,
   PinnedRef,
   ProjectItem,
+  RefLink,
   addProject,
   archiveProject,
   collapseAutoChildren,
@@ -51,9 +52,22 @@ import {
   getNoAggregateChildren,
   getExclusiveExpand,
   getExpandHeadings,
+  getDeleteChildrenOnLinkRemove,
+  getHideDeleted,
+  getRefLinks,
   getPinned,
   getSortDoneLast,
+  getHideCompleted,
   getTaskOrder,
+  addRefLink,
+  removeRefLink,
+  pruneRefLinks,
+  rememberAutoDeletion,
+  forgetAutoDeletion,
+  isAutoDeleted,
+  autoDeletedChains,
+  noteTargetOf,
+  noteTargetsOf,
   isPinned,
   isProjectPinned,
   makeSettings,
@@ -916,6 +930,11 @@ class BoardView extends ItemView {
       new Notice("找不到已存在的笔记：" + sub.path);
       return;
     }
+    // 0.2.1: remember the destination so 返回前一位置 can come back here.
+    this.pushNav({
+      link: file.path,
+      label: sub.heading ? sub.heading : sub.block ? "^" + sub.block : file.basename,
+    });
     const leaf = this.app.workspace.getLeaf(true);
     try {
       const state: Record<string, unknown> = {};
@@ -939,9 +958,15 @@ class BoardView extends ItemView {
     const add = bar.createEl("button", { cls: "tlb-btn", text: "＋ 添加项目" });
     add.onclick = () => this.editProject(null, null);
     const refresh = bar.createEl("button", { cls: "tlb-btn", text: "↻ 刷新" });
+    refresh.title = "重读笔记并按标题派生规则合并子项目（只增改、不复活已删除项），完成后全部折叠";
     refresh.onclick = async () => {
       clearDocCache();
       this.previews.clear();
+      // 0.2.1: refresh re-derives heading children (merge-style, memory-aware)
+      // and returns the board to the all-collapsed initial state.
+      await this.plugin.rederiveAll();
+      for (const v of this.plugin.boardViews()) v.collapseAll();
+      await this.plugin.save();
       await this.render();
     };
     const settings = bar.createEl("button", { cls: "tlb-btn", text: "设置" });
@@ -996,6 +1021,10 @@ class BoardView extends ItemView {
 
     // 0.1.2: aggregate the whole subtree before drawing any row.
     await this.collectStats();
+    // 0.2.1: drop 关联 rows whose anchor project no longer exists.
+    if (pruneRefLinks(this.plugin.settings, (pid) => !!findItem(this.plugin.settings, pid))) {
+      await this.plugin.save();
+    }
 
     // ---- 置顶汇总（0.0.9）：选中任务在本列表重复显示，Ctrl+点击跳回原项目 ----
     await this.drawPinned(tbody);
@@ -1064,6 +1093,9 @@ class BoardView extends ItemView {
         del.onclick = async (e: MouseEvent) => {
           e.stopPropagation();
           if (!window.confirm("删除「" + displayName(item) + "」及其所有子项目？项目会进入「已删除项目」备份。")) return;
+          // 0.2.1: deleting a derived heading child is remembered per parent,
+          // so refresh / reload does not resurrect it (unless re-added by hand).
+          this.plugin.rememberAutoDeletionFor(item);
           trashProject(this.plugin.settings, item.id, Date.now());
           await this.plugin.save();
           await this.render();
@@ -1086,6 +1118,8 @@ class BoardView extends ItemView {
           // 0.1.9: collapse everything from any row's context menu.
           menu.addItem((mi) => mi.setTitle("折叠全部项目和任务").setIcon("chevrons-down-up")
             .onClick(() => void this.plugin.toggleAllPanels()));
+          // 0.2.1: attach a link row / copy this row's wikilink / go back.
+          this.addRefMenuItems(menu, item.id, item.link || null, "项目");
           menu.showAtMouseEvent(e);
         };
 
@@ -1104,20 +1138,35 @@ class BoardView extends ItemView {
           cls: groupOnly ? "tlb-c-count" : "tlb-c-count tlb-clickable",
           text: groupOnly ? "—" : stat.done + "/" + stat.total,
         });
-        // 0.1.9: stats/bar click unfolds the NEXT LEVEL of a collapsed parent
-        // (same as the toggle); leaf rows and unfolded parents open the pane.
+        // 0.2.1: stats/bar click is a true TOGGLE on every level — a collapsed
+        // parent unfolds its next level of sub-projects, an unfolded parent
+        // folds its whole subtree back; leaf rows keep the task-pane toggle.
+        // A parent whose children are ONLY auto whole-note twins of its own
+        // link (0.1.5 migration artifacts) still counts as a leaf row.
         const expandFromStats = (e: MouseEvent): void => {
           e.stopPropagation();
-          if (item.children.length && item.collapsed) {
-            this.collapsePreviousExpand(item.id);
-            toggleCollapsed(this.plugin.settings, item.id);
-            void this.plugin.save().then(() => this.render());
+          const ownTargets = noteTargetsOf(item.link);
+          const meaningful = item.children.some((c) => {
+            if (!c.auto) return true;
+            const sub = parseLink(c.link);
+            if (!(sub && sub.path && !sub.heading && !sub.block)) return true;
+            return !ownTargets.has(noteTargetOf(c.link));
+          });
+          if (meaningful) {
+            if (item.collapsed) {
+              this.collapsePreviousExpand(item.id);
+              toggleCollapsed(this.plugin.settings, item.id);
+              void this.plugin.save().then(() => this.render());
+            } else {
+              this.collapseSubtree(item);
+              void this.plugin.save().then(() => this.render());
+            }
           } else {
             this.toggleExpand(item.id);
           }
         };
         const statsTitle = item.children.length
-          ? (item.collapsed ? "点击展开下一级子项目" : "点击展开任务清单")
+          ? (item.collapsed ? "点击展开下一级子项目" : "点击折叠收起子项目")
           : "点击展开任务";
         if (!groupOnly) {
           countTd.title = statsTitle;
@@ -1161,6 +1210,9 @@ class BoardView extends ItemView {
         };
         attachTouchDrag(rowGrip, row, "tr.tlb-row", "tlb-drop-target", () => item.id,
           (node) => (node as HTMLElement).dataset.id || "", dropProject);
+
+        // 0.2.1: virtual 关联 rows anchored to this project (child-like rows).
+        if (!item.collapsed) this.drawRefRows(tbody, item.id, depth + 1);
 
         if (isOpen) {
           // 0.1.8: with「父级不汇总全部子任务」on, a parent WITH children draws
@@ -1356,6 +1408,168 @@ class BoardView extends ItemView {
     walk(this.plugin.settings.projects);
   }
 
+  /**
+   * 0.2.1: fold one project's whole subtree (used by the stats/bar toggle so
+   * a second click closes what the first click opened). Panels living inside
+   * the subtree are closed as well.
+   */
+  collapseSubtree(root: ProjectItem): void {
+    const fold = (it: ProjectItem): void => {
+      it.collapsed = true;
+      for (const c of it.children || []) fold(c);
+    };
+    const collectIds = (it: ProjectItem, out: Set<string>): void => {
+      out.add(it.id);
+      for (const c of it.children || []) collectIds(c, out);
+    };
+    const ids = new Set<string>();
+    collectIds(root, ids);
+    fold(root);
+    for (const openId of Array.from(this.expanded)) {
+      if (ids.has(openId)) this.expanded.delete(openId);
+    }
+  }
+
+  // ---------------------- 0.2.1 helpers ---------------------- //
+
+  /** Remember the last jump target so 右键 → 返回前一位置 can undo it. */
+  private pushNav(entry: { link: string; line?: number; label: string }): void {
+    const h = this.plugin.navHistory;
+    h.push(entry);
+    if (h.length > 50) h.splice(0, h.length - 50);
+  }
+
+  /** Right-click → 返回前一位置: reopen the most recent jump target. */
+  private async goBack(): Promise<void> {
+    const entry = this.plugin.navHistory.pop();
+    if (!entry) {
+      new Notice("没有可返回的前一位置");
+      return;
+    }
+    if (typeof entry.line === "number" && entry.line >= 0) {
+      const file = fileFor(this.app, entry.link, "");
+      if (!file) {
+        new Notice("找不到已存在的笔记：" + entry.link);
+        return;
+      }
+      const leaf = this.app.workspace.getLeaf(true);
+      try {
+        await leaf.openFile(file, { eState: { line: entry.line } });
+      } catch (_e) {
+        await leaf.openFile(file);
+      }
+    } else {
+      await this.jumpTo(entry.link);
+    }
+  }
+
+  /** Clipboard write with an execCommand fallback (and a Notice either way). */
+  private async copyText(text: string, label: string): Promise<void> {
+    try {
+      const nav = navigator as Navigator & { clipboard?: { writeText?: (s: string) => Promise<void> } };
+      if (nav.clipboard && typeof nav.clipboard.writeText === "function") {
+        await nav.clipboard.writeText(text);
+      } else {
+        const doc = this.contentEl.ownerDocument;
+        const ta = doc.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        doc.body.appendChild(ta);
+        ta.select();
+        doc.execCommand("copy");
+        ta.remove();
+      }
+      new Notice("已复制" + label + "：" + text);
+    } catch (_e) {
+      new Notice("复制失败，请手动复制：" + text);
+    }
+  }
+
+  /**
+   * Copyable wikilink for a task: its own `^blockid` when present, otherwise
+   * the nearest heading above it — `[[笔记#标题]]` / `[[笔记#^块ID]]`.
+   */
+  private taskLink(pv: PreviewData, t: PreviewTask): string | null {
+    if (!pv.file) return null;
+    const blockM = /\s\^([A-Za-z0-9_-]+)\s*$/.exec(String(t.raw || ""));
+    if (blockM) return "[[" + pv.file.basename + "#^" + blockM[1] + "]]";
+    const lines = String(pv.text || "").split(/\r?\n/);
+    for (let i = Math.min(t.line - 1, lines.length - 1); i >= 0; i -= 1) {
+      const hm = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/.exec(lines[i] || "");
+      if (hm) return "[[" + pv.file.basename + "#" + headingName(hm[1]) + "]]";
+    }
+    return "[[" + pv.file.basename + "]]";
+  }
+
+  /** Right-click → 关联任务或项目: pick any note/heading/block as a link row. */
+  private attachRef(anchor: string): void {
+    new NotePickerModal(this.app, (link) => {
+      if (!addRefLink(this.plugin.settings, anchor, link, "")) return;
+      void this.plugin.save().then(() => this.render());
+    }).open();
+  }
+
+  /** Shared menu entries for project / task rows (0.2.1). */
+  private addRefMenuItems(
+    menu: { addItem: (cb: (mi: { setTitle: (t: string) => unknown; setIcon: (i: string) => unknown; onClick: (fn: () => void) => unknown }) => unknown) => unknown },
+    anchor: string,
+    copySource: string | null,
+    copyLabel: string
+  ): void {
+    menu.addItem((mi) => mi.setTitle("关联任务或项目…").setIcon("link")
+      .onClick(() => this.attachRef(anchor)));
+    menu.addItem((mi) => mi.setTitle("复制当前" + copyLabel + "链接").setIcon("copy")
+      .onClick(() => {
+        if (!copySource) {
+          new Notice("这一行没有可复制的链接");
+          return;
+        }
+        void this.copyText(copySource, copyLabel);
+      }));
+    menu.addItem((mi) => mi.setTitle("返回前一位置").setIcon("undo-2")
+      .onClick(() => void this.goBack()));
+  }
+
+  /**
+   * 0.2.1: virtual 关联 rows anchored to a project row. They are drawn like
+   * child rows, cannot be edited or checked, and only jump / delete.
+   */
+  private drawRefRows(tbody: HTMLTableSectionElement, anchor: string, depth: number): void {
+    const refs = getRefLinks(this.plugin.settings).filter((r) => r.anchor === anchor);
+    for (const ref of refs) {
+      const row = tbody.createEl("tr", { cls: "tlb-row tlb-child tlb-ref-row" });
+      row.dataset.ref = ref.id;
+      row.style.setProperty("--tlb-depth", String(depth));
+      const numTd = row.createEl("td", { cls: "tlb-c-num" });
+      const box = numTd.createDiv({ cls: "tlb-num-box" });
+      box.createEl("span", { cls: "tlb-toggle-ph" });
+      box.createEl("span", { cls: "tlb-num", text: "🔗" });
+      const nameTd = row.createEl("td", { cls: "tlb-c-name" });
+      const nameEl = nameTd.createEl("a", { cls: "internal-link tlb-name", text: ref.text || ref.link });
+      nameEl.title = ref.link + "（Ctrl+点击跳转；不可编辑，右键可删除）";
+      nameEl.onclick = (e: MouseEvent) => {
+        e.preventDefault();
+        if (e.ctrlKey || e.metaKey) void this.jumpTo(ref.link);
+      };
+      row.createEl("td", { cls: "tlb-c-count" }).createSpan({ cls: "tlb-hint", text: "关联" });
+      row.createEl("td", { cls: "tlb-c-bar" }).createEl("span", { cls: "tlb-pct", text: "—" });
+      row.oncontextmenu = (e: MouseEvent) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const menu = new Menu(this.app);
+        menu.addItem((mi) => mi.setTitle("删除该关联").setIcon("x")
+          .onClick(() => {
+            removeRefLink(this.plugin.settings, ref.id);
+            void this.plugin.save().then(() => this.render());
+          }));
+        menu.addItem((mi) => mi.setTitle("返回前一位置").setIcon("undo-2")
+          .onClick(() => void this.goBack()));
+        menu.showAtMouseEvent(e);
+      };
+    }
+  }
+
   hasOpenPanels(): boolean {
     return this.expanded.size > 0;
   }
@@ -1432,6 +1646,8 @@ class BoardView extends ItemView {
       }
     };
     for (const e of entries) {
+      // 0.2.2: completed pinned tasks are hidden as well; stats stay full.
+      if (e.kind === "task" && getHideCompleted(this.plugin.settings) && e.task.done) continue;
       const line = listEl.createDiv({ cls: "tlb-task-row tlb-pinned-task" });
       line.dataset.line = String(e.ref.line);
       const grip = line.createEl("span", { cls: "tlb-grip tlb-task-grip", text: "⠿" });
@@ -1587,6 +1803,8 @@ class BoardView extends ItemView {
       new Notice("该任务没有关联笔记");
       return;
     }
+    // 0.2.1: remember the destination so 返回前一位置 can come back here.
+    this.pushNav({ link: pv.file.path, line: task.line, label: task.text || "第 " + (task.line + 1) + " 行" });
     const leaf = this.app.workspace.getLeaf(true);
     try {
       // eState.line is 0-based in Obsidian's editor state.
@@ -1821,6 +2039,15 @@ class BoardView extends ItemView {
       owned.sort((a, b) => Number(a.task.done) - Number(b.task.done));
     }
 
+    // 0.2.2: hide completed rows when the switch is on. Head stats and the
+    // progress bar keep counting EVERY task (real progress); drag still
+    // operates on the full owned list so hidden rows keep their slots.
+    const hideDone = getHideCompleted(this.plugin.settings);
+    const visibleCount = hideDone ? owned.filter((o) => !o.task.done).length : owned.length;
+    if (hideDone && owned.length > 0 && visibleCount === 0) {
+      list.createDiv({ cls: "tlb-hint", text: "全部任务已完成（已隐藏）。" });
+    }
+
     const persistOrder = async (): Promise<void> => {
       const byOwner = new Map<string, number[]>();
       for (const o of owned) {
@@ -1846,6 +2073,8 @@ class BoardView extends ItemView {
 
     for (const o of owned) {
       const { task: t, no, ownerId: oid, ownerPv: opv, ownerName: oname } = o;
+      // 0.2.2: completed tasks are not drawn when hideCompleted is on.
+      if (hideDone && t.done) continue;
       const autoEdit = !!(pe && pe.id === oid && t.line === pe.line);
       if (autoEdit) this.pendingEdit = null;
       const line = list.createDiv({ cls: "tlb-task-row" });
@@ -1958,6 +2187,8 @@ class BoardView extends ItemView {
         // 0.1.9: collapse everything from any task's context menu.
         menu.addItem((item2) => item2.setTitle("折叠全部项目和任务").setIcon("chevrons-down-up")
           .onClick(() => void this.plugin.toggleAllPanels()));
+        // 0.2.1: attach a link row under this task / copy its wikilink / go back.
+        this.addRefMenuItems(menu, oid + ":" + t.line, this.taskLink(opv, t), "任务");
         menu.showAtMouseEvent(e);
       };
 
@@ -1967,6 +2198,35 @@ class BoardView extends ItemView {
         e.stopPropagation();
         void this.jumpToTask(opv, t);
       };
+
+      // 0.2.1: virtual 关联 rows anchored to this task (read-only, jump-only).
+      const taskRefs = getRefLinks(this.plugin.settings).filter((r) => r.anchor === oid + ":" + t.line);
+      for (const ref of taskRefs) {
+        const rline = list.createDiv({ cls: "tlb-task-row tlb-ref-task" });
+        rline.dataset.ref = ref.id;
+        rline.createEl("span", { cls: "tlb-num", text: "🔗" });
+        const rtext = rline.createEl("span", { cls: "tlb-task-text", text: ref.text || ref.link });
+        rtext.title = ref.link + "（Ctrl+点击跳转；不可编辑、不可勾选，右键可删除）";
+        rline.onclick = (ev: MouseEvent) => {
+          if (ev.ctrlKey || ev.metaKey) {
+            ev.preventDefault();
+            void this.jumpTo(ref.link);
+          }
+        };
+        rline.oncontextmenu = (ev: MouseEvent) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const menu = new Menu(this.app);
+          menu.addItem((mi) => mi.setTitle("删除该关联").setIcon("x")
+            .onClick(() => {
+              removeRefLink(this.plugin.settings, ref.id);
+              void this.plugin.save().then(() => this.render());
+            }));
+          menu.addItem((mi) => mi.setTitle("返回前一位置").setIcon("undo-2")
+            .onClick(() => void this.goBack()));
+          menu.showAtMouseEvent(ev);
+        };
+      }
     }
   }
 
@@ -2017,12 +2277,17 @@ async function expandHeadingsFor(app: App, settings: BoardSettings, item: Projec
 }
 
 /**
- * 0.1.8: rebuild one item's auto heading children with taskHeadingTree
- * (taskless levels skipped). Manual children and the old collapsed state
- * (matched by link) are preserved. Returns true when the derived tree
- * differs from what is stored, so callers only persist real changes.
+ * 0.1.8 / 0.2.1: rebuild one item's auto heading children with taskHeadingTree
+ * (taskless levels skipped), MERGE-style:
+ *  - matched children (by link) keep their object → id / collapsed / taskOrder
+ *    anchors and pinned refs survive a heading level change (#### → ### lifts
+ *    the row one level up);
+ *  - chains remembered as manually deleted (deletedAuto per derivation root)
+ *    are pruned, so refresh / reload never resurrects them;
+ *  - manual children are always kept.
+ * Returns true when the derived tree differs from what is stored.
  */
-async function rederiveHeadingChildren(app: App, item: ProjectItem): Promise<boolean> {
+async function rederiveHeadingChildren(app: App, item: ProjectItem, settings?: BoardSettings): Promise<boolean> {
   const sub = parseLink(item.link);
   if (!sub || !sub.path || sub.heading || sub.block) return false; // whole notes only
   const file = fileFor(app, sub.path, "");
@@ -2034,25 +2299,79 @@ async function rederiveHeadingChildren(app: App, item: ProjectItem): Promise<boo
     child.children = build(n.children);
     return child;
   });
-  const fresh = build(taskHeadingTree(text, file.basename));
+  const rootId = item.id;
+  const hide = settings ? getHideDeleted(settings) : true;
+  // prune remembered-deleted chains (matched against the root-internal path)
+  const pruneMemory = (nodes: ProjectItem[], chain: string[]): ProjectItem[] => {
+    const out: ProjectItem[] = [];
+    for (const n of nodes) {
+      const next = chain.concat([n.link]);
+      if (hide && settings && isAutoDeleted(settings, rootId, next)) continue;
+      out.push({ ...n, children: pruneMemory(n.children, next) });
+    }
+    return out;
+  };
+  const fresh = pruneMemory(build(taskHeadingTree(text, file.basename)), []);
+  const oldAuto = item.children.filter((c) => c.auto);
   const sameShape = (a: ProjectItem[], b: ProjectItem[]): boolean =>
     a.length === b.length && a.every((x, i) =>
-      x.name === b[i].name && x.link === b[i].link && sameShape(x.children, b[i].children));
-  const oldAuto = item.children.filter((c) => c.auto);
+      x.name === b[i].name && x.link === b[i].link && sameShape(x.children, b[i].children.filter((c) => c.auto)));
   if (sameShape(fresh, oldAuto)) return false;
-  const carry = (nodes: ProjectItem[], olds: ProjectItem[]): void => {
-    for (const n of nodes) {
-      const old = olds.find((o) => o.link === n.link);
-      if (old) {
-        n.collapsed = old.collapsed;
-        carry(n.children, old.children.filter((c) => c.auto));
+  // 0.2.1: pool every old auto item by link BEFORE merging, so a heading
+  // level change (#### → ### moves the node between parents) still reuses the
+  // same object → stable id / collapsed state / taskOrder & pinned anchors.
+  const pool = new Map<string, ProjectItem[]>();
+  const collectPool = (list: ProjectItem[]): void => {
+    for (const o of list) {
+      if (o.auto) {
+        const arr = pool.get(o.link) || [];
+        arr.push(o);
+        pool.set(o.link, arr);
       }
+      collectPool(o.children.filter((c) => c.auto));
     }
   };
-  carry(fresh, oldAuto);
+  collectPool(oldAuto);
+  const merge = (freshNodes: ProjectItem[]): ProjectItem[] =>
+    freshNodes.map((n) => {
+      const arr = pool.get(n.link);
+      const old = arr && arr.length ? arr.shift() : null;
+      if (old) {
+        const manual = old.children.filter((c) => !c.auto);
+        old.children = merge(n.children).concat(manual);
+        return old; // reuse → stable id / collapsed state / anchors
+      }
+      const child = newProject(n.name, n.link, true); // fresh items are ProjectItems
+      child.children = merge(n.children);
+      return child;
+    });
+  const merged = merge(fresh);
   const manual = item.children.filter((c) => !c.auto);
-  item.children = fresh.concat(manual);
+  item.children = merged.concat(manual);
   return true;
+}
+
+/**
+ * 0.2.1: a manual (re-)add of `item` clears the matching remembered deletion
+ * chain under its derivation root, so the item shows up again (需求④「除非再
+ * 手工添加」).
+ */
+function forgetDeletionFor(settings: BoardSettings, item: ProjectItem): void {
+  if (!item.link) return;
+  const chain: string[] = [item.link];
+  const guard = new Set<string>();
+  let pid = findParentId(settings, item.id);
+  let cur = pid ? findItem(settings, pid) : null;
+  let rootId: string | null = null;
+  while (cur && !guard.has(cur.id)) {
+    guard.add(cur.id);
+    const sub = cur.link ? parseLink(cur.link) : null;
+    if (sub && sub.path && !sub.heading && !sub.block) { rootId = cur.id; break; }
+    chain.unshift(cur.link);
+    const npid = findParentId(settings, cur.id);
+    cur = npid ? findItem(settings, npid) : null;
+  }
+  if (rootId) forgetAutoDeletion(settings, rootId, chain);
 }
 
 async function applyProjectLinks(
@@ -2063,24 +2382,52 @@ async function applyProjectLinks(
   data: { name: string; link: string }
 ): Promise<void> {
   const settings = plugin.settings;
+  const existed = id ? findItem(settings, id) : null;
+  const oldLink = existed ? existed.link : "";
   if (id) updateProject(settings, id, data);
   const item = id ? findItem(settings, id) : addProject(settings, data, parentId);
   if (!item) return;
+  // 0.2.1: a removed note link deletes that note's derived auto children
+  // (when the new setting is on). Manual children are never touched.
+  if (existed && getDeleteChildrenOnLinkRemove(settings)) {
+    const oldT = noteTargetsOf(oldLink);
+    const newT = noteTargetsOf(item.link);
+    for (const t of oldT) {
+      if (newT.has(t)) continue;
+      item.children = item.children.filter((c) => !(c.auto && noteTargetOf(c.link) === t));
+    }
+  }
   const links = parseLinks(data.link);
   // 0.1.5: parent KEEPS its link so its row still shows aggregate progress.
   // A single linked note keeps the legacy heading-expansion on the parent;
   // multiple notes become sibling auto children next to manual ones.
   // collectStats de-duplicates identical note+line tasks, so no double count.
   if (links.length > 1) {
-    item.children = item.children.filter((c) => !c.auto);
+    // 0.2.1: keep + rederive existing auto children per note (ids survive),
+    // only genuinely NEW notes get a fresh whole-note child.
+    const expand = getExpandHeadings(settings);
+    const kept: ProjectItem[] = [];
     for (const link of links) {
-      const child = newProject("", link, true);
-      item.children.push(child);
-      await expandHeadingsFor(app, settings, child);
+      const target = noteTargetOf(link);
+      const existing = item.children.find((c) => c.auto && noteTargetOf(c.link) === target);
+      if (existing) {
+        existing.link = link;
+        if (expand) await rederiveHeadingChildren(app, existing, settings);
+        kept.push(existing);
+      } else {
+        const child = newProject("", link, true);
+        item.children.push(child);
+        await expandHeadingsFor(app, settings, child);
+        kept.push(child);
+      }
     }
-  } else {
-    await expandHeadingsFor(app, settings, item);
+    const manual = item.children.filter((c) => !c.auto);
+    item.children = kept.concat(manual);
+  } else if (getExpandHeadings(settings)) {
+    await rederiveHeadingChildren(app, item, settings);
   }
+  // 0.2.1: a manual re-add clears the matching deletion memory.
+  forgetDeletionFor(settings, item);
   await plugin.save();
 }
 
@@ -2148,13 +2495,48 @@ class TaskListSettingTab extends PluginSettingTab {
         return d;
       });
 
+    // 0.2.2: hide-completed switch sits BEFORE the sort switch; while it is
+    // on, sorting by "unfinished first" makes no sense and is disabled.
     new Setting(containerEl)
-      .setName("自动排序：未完成优先")
+      .setName("隐藏已完成任务")
+      .setDesc("开启后，项目列表与置顶汇总里已勾选完成的任务不再显示，仅显示未完成任务（统计数字与进度条仍按全部任务计算）。开启时「自动排序：未完成优先」不可设置。")
+      .addToggle((t) => {
+        t.setValue(getHideCompleted(this.plugin.settings));
+        t.onChange(async (v) => {
+          this.plugin.settings.hideCompleted = v;
+          await this.plugin.save();
+          this.display(); // re-render so the sort toggle greys / un-greys
+          await this.plugin.refreshViews();
+        });
+        return t;
+      });
+
+    const sortToggleDisabled = getHideCompleted(this.plugin.settings);
+    const sortSetting = new Setting(containerEl)
+      .setName("自动排序：未完成优先" + (sortToggleDisabled ? "（已被「隐藏已完成任务」停用）" : ""))
       .setDesc("开启后未完成的任务显示在上方，已完成的归集到下方；两组内保留手动拖拽的顺序。")
       .addToggle((t) => {
         t.setValue(getSortDoneLast(this.plugin.settings));
+        if (sortToggleDisabled) t.setDisabled(true);
         t.onChange(async (v) => {
           this.plugin.settings.sortDoneLast = v;
+          await this.plugin.save();
+          await this.plugin.refreshViews();
+        });
+        return t;
+      });
+    if (sortToggleDisabled) {
+      const se = (sortSetting as unknown as { settingEl?: HTMLElement }).settingEl;
+      if (se) se.addClass("tlb-setting-disabled");
+    }
+
+    new Setting(containerEl)
+      .setName("已删除任务不再显示")
+      .setDesc("开启后，手动删除过的派生子项目/任务会被记住（按项目分别记忆），刷新、重启或开关其它选项都不会重新出现；在对应项目里重新手工添加同名关联后恢复。关闭则刷新/重启时会重新派生显示。")
+      .addToggle((t) => {
+        t.setValue(getHideDeleted(this.plugin.settings));
+        t.onChange(async (v) => {
+          this.plugin.settings.hideDeleted = v;
           await this.plugin.save();
           await this.plugin.refreshViews();
         });
@@ -2198,9 +2580,11 @@ class TaskListSettingTab extends PluginSettingTab {
           if (v && !s.expandHeadings) snapshotBeforeHeadings(s);
           s.expandHeadings = v;
           if (v) {
+            // 0.2.1: re-enable uses the MERGE-style rederivation so manually
+            // deleted chains (deletion memory) are never resurrected.
             const walk = async (list: ProjectItem[]): Promise<void> => {
               for (const it of list) {
-                await expandHeadingsFor(this.app, s, it);
+                try { await rederiveHeadingChildren(this.app, it, s); } catch (_e) { /* keep going */ }
                 await walk(it.children);
               }
             };
@@ -2211,6 +2595,19 @@ class TaskListSettingTab extends PluginSettingTab {
           await this.plugin.save();
           await this.plugin.refreshViews();
           this.display();
+        });
+        return t;
+      });
+
+    new Setting(containerEl)
+      .setName("删除关联笔记双链后对应子项目删除")
+      .setDesc("开启后，编辑项目把某个 [[笔记]] 关联移除（或清空）时，该笔记派生的自动子项目会一并删除；手工添加的子项目不受影响。关闭则只改链接、子项目保留。")
+      .addToggle((t) => {
+        t.setValue(getDeleteChildrenOnLinkRemove(this.plugin.settings));
+        t.onChange(async (v) => {
+          this.plugin.settings.deleteChildrenOnLinkRemove = v;
+          await this.plugin.save();
+          await this.plugin.refreshViews();
         });
         return t;
       });
@@ -2269,6 +2666,7 @@ class TaskListSettingTab extends PluginSettingTab {
         const del = row.createEl("button", { text: "×", title: "删除（移入已删除项目）" });
         del.onclick = async () => {
           if (!window.confirm("删除「" + displayName(it) + "」及其所有子项目？项目会进入「已删除项目」备份。")) return;
+          this.plugin.rememberAutoDeletionFor(it); // 0.2.1 deletion memory
           trashProject(this.plugin.settings, it.id, Date.now());
           await this.plugin.save();
           this.display();
@@ -2462,6 +2860,8 @@ export default class TaskListPlugin extends Plugin {
   private syncTimer: number | null = null;
   /** 0.1.6: always-visible bottom-right collapse / expand button. */
   private collapseFab: HTMLElement | null = null;
+  /** 0.2.1: recent jump destinations for 右键 → 返回前一位置 (newest last). */
+  navHistory: Array<{ link: string; line?: number; label: string }> = [];
 
   async onload(): Promise<void> {
     try {
@@ -2559,13 +2959,16 @@ export default class TaskListPlugin extends Plugin {
   }
 
   /** 0.1.8: rebuild every whole-note link's auto heading children at load. */
-  private async rederiveHeadingTrees(): Promise<boolean> {
+  async rederiveHeadingTrees(): Promise<boolean> {
     let changed = false;
+    // 0.2.1: derivation is opt-in — with the heading switch off a refresh or
+    // reload must NOT invent heading children (regression guard).
+    if (!getExpandHeadings(this.settings)) return changed;
     const walk = async (list: ProjectItem[]): Promise<void> => {
       for (const it of list) {
         if (it.link) {
           try {
-            changed = (await rederiveHeadingChildren(this.app, it)) || changed;
+            changed = (await rederiveHeadingChildren(this.app, it, this.settings)) || changed;
           } catch (_e) { /* keep going; next load retries */ }
         }
         await walk(it.children || []);
@@ -2573,6 +2976,28 @@ export default class TaskListPlugin extends Plugin {
     };
     await walk(this.settings.projects);
     return changed;
+  }
+
+  /**
+   * 0.2.1: record a deleted derived child's chain under its derivation root
+   * (nearest whole-note ancestor), so refresh / reload keeps it deleted.
+   */
+  rememberAutoDeletionFor(item: ProjectItem): void {
+    if (!item.auto || !item.link) return; // manual rows come back by themselves
+    const chain: string[] = [item.link];
+    const guard = new Set<string>();
+    let pid = findParentId(this.settings, item.id);
+    let cur = pid ? findItem(this.settings, pid) : null;
+    let rootId: string | null = null;
+    while (cur && !guard.has(cur.id)) {
+      guard.add(cur.id);
+      const sub = cur.link ? parseLink(cur.link) : null;
+      if (sub && sub.path && !sub.heading && !sub.block) { rootId = cur.id; break; }
+      chain.unshift(cur.link);
+      const npid = findParentId(this.settings, cur.id);
+      cur = npid ? findItem(this.settings, npid) : null;
+    }
+    if (rootId) rememberAutoDeletion(this.settings, rootId, chain);
   }
 
   /** Periodic data.json -> md backup. Interval comes from settings (minutes). */
@@ -2598,7 +3023,8 @@ export default class TaskListPlugin extends Plugin {
     this.collapseFab = btn;
   }
 
-  private boardViews(): BoardView[] {
+  /** 0.2.1: public — the refresh button collapses every board view. */
+  boardViews(): BoardView[] {
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE) || [];
     return leaves.map((leaf) => leaf.view).filter((v): v is BoardView => v instanceof BoardView);
   }
