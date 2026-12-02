@@ -434,3 +434,27 @@ body > button.tlb-fab:hover { opacity: 1; }
   color: var(--text-muted);
   white-space: nowrap;
 }
+
+/* ---------- 0.2.1: virtual 关联 rows (jump-only link entries) ---------- */
+tr.tlb-ref-row .tlb-num { font-size: 13px; }
+tr.tlb-ref-row .tlb-name {
+  color: var(--text-muted);
+  text-decoration: none;
+  font-style: italic;
+}
+.tlb-task-row.tlb-ref-task {
+  opacity: 0.85;
+  padding-left: 26px;
+}
+.tlb-task-row.tlb-ref-task .tlb-num { font-size: 12px; margin-right: 6px; }
+.tlb-task-row.tlb-ref-task .tlb-task-text {
+  color: var(--text-muted);
+  font-style: italic;
+  cursor: pointer;
+}
+
+/* ---------- 0.2.2: hide-completed disables the sort setting ---------- */
+.setting.tlb-setting-disabled .setting-item-name,
+.setting.tlb-setting-disabled .setting-item-description {
+  color: var(--text-faint);
+}
