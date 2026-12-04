@@ -399,26 +399,132 @@ tr.tlb-pinned-row td { background: var(--background-modifier-hover); }
 .tlb-search-hit .tlb-hint { margin-left: auto; }
 .tlb-pinned-task .tlb-grip { flex: 0 0 auto; cursor: grab; }
 
-/* Always-visible, workspace-level button. Body scope keeps it above every view. */
-body > button.tlb-fab {
-  position: fixed;
+/* 0.2.4: FAB is scoped to each board view — it never appears in other notes.
+   0.3.0: the FAB docks to the leaf CONTAINER (`.workspace-leaf-content`), which
+   is OUTSIDE `.tlb-view` — the old `.tlb-view button.tlb-fab` selector stopped
+   matching, the absolute positioning/size silently dropped and the button
+   rendered as a full-width bar at the bottom. Scope to the container instead.
+   0.3.2: two round nodes joined by a slim waist (figure-8 outline). Default
+   state = only the collapse node (38px round button); hovering expands the
+   shell horizontally and reveals the back-to-top node on the right. The shell
+   itself is transparent — the visible shape is drawn by its children, so
+   drop-shadow() follows the true 8-shape outline. */
+.workspace-leaf-content .tlb-view { position: relative; }
+.workspace-leaf-content button.tlb-fab {
+  position: absolute;
   right: 18px;
   bottom: 18px;
-  z-index: 9999;
-  width: 38px;
+  /* 0.2.9: docked to the view CONTAINER, topmost layer inside the pane. */
+  z-index: 999;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  width: auto;
   height: 38px;
   padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  cursor: pointer;
+  overflow: visible;
+  filter: drop-shadow(0 2px 8px rgba(0, 0, 0, 0.28));
+  touch-action: none;
+}
+.workspace-leaf-content button.tlb-fab .tlb-fab-node {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: 38px;
+  height: 38px;
+  min-width: 38px;
   border-radius: 50%;
   border: 1px solid var(--background-modifier-border);
   background: var(--background-primary-alt, var(--background-primary));
   color: var(--text-normal);
   font-size: 18px;
-  line-height: 1;
+  line-height: 36px;
+  text-align: center;
   cursor: pointer;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
-  opacity: 0.75;
+  overflow: hidden;
+  transition: width 160ms ease, min-width 160ms ease, opacity 160ms ease, transform 160ms ease;
 }
-body > button.tlb-fab:hover { opacity: 1; }
+.workspace-leaf-content button.tlb-fab .tlb-fab-waist {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: 0;
+  height: 22px; /* narrower than the 38px node diameter — the figure-8 waist */
+  margin: 0 -5px;
+  border-radius: 11px;
+  background: var(--background-primary-alt, var(--background-primary));
+  transition: width 160ms ease, margin 160ms ease;
+  z-index: 2; /* overlaps the node borders so the join looks seamless */
+}
+.workspace-leaf-content button.tlb-fab .tlb-fab-top {
+  width: 0;
+  min-width: 0;
+  opacity: 0;
+  transform: translateX(-12px);
+  pointer-events: none;
+}
+.workspace-leaf-content button.tlb-fab:hover .tlb-fab-waist {
+  width: 16px;
+}
+.workspace-leaf-content button.tlb-fab:hover .tlb-fab-top {
+  width: 38px;
+  min-width: 38px;
+  opacity: 1;
+  transform: translateX(0);
+  pointer-events: auto;
+}
+.workspace-leaf-content button.tlb-fab:hover { opacity: 1; }
+
+/* ---------- 0.2.9: explicit × clears the whole search keyword ---------- */
+.tlb-view button.tlb-search-clear {
+  flex: 0 0 auto;
+  margin-left: 4px;
+  padding: 0 9px;
+  min-width: 26px;
+  height: 26px;
+  line-height: 1;
+  font-size: calc(var(--tlb-font-size, 14px) + 3px);
+  border-radius: 6px;
+}
+.tlb-view button.tlb-search-clear.tlb-search-clear-off { display: none; }
+
+/* ---------- 0.2.4: task note detail window ---------- */
+.tlb-note-modal { min-width: 320px; max-width: 640px; }
+.tlb-note-modal h2 { font-size: calc(var(--tlb-font-size, 14px) + 3px); margin: 0 0 8px; }
+.tlb-note-box {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin: 8px 0;
+  max-height: 50vh;
+  overflow: auto;
+  cursor: text;
+}
+.tlb-note-line {
+  font-size: var(--tlb-font-size, 14px);
+  line-height: 1.5;
+  padding: 1px 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tlb-note-area {
+  width: 100%;
+  min-height: 160px;
+  margin: 8px 0;
+  font-size: var(--tlb-font-size, 14px);
+  line-height: 1.5;
+  resize: vertical;
+  box-sizing: border-box;
+}
+.tlb-task-op.tlb-task-note { font-size: calc(var(--tlb-font-size, 14px) + 2px); }
+
+/* 0.2.4: swap button is desktop-only. */
+@media (max-width: 700px) {
+  .tlb-swap-btn { display: none !important; }
+}
 
 /* ---------- 0.1.7: top-anchored paged search + aggregate source tag ---------- */
 .tlb-search-results.tlb-search-hidden { display: none; }
