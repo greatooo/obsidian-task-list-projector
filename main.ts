@@ -93,7 +93,6 @@ import {
   pinTask,
   getFontSize,
   getLinkNoteTask,
-  getSwapButton,
   pruneDeleted,
   removeProject,
   renameLinkedNotes,
@@ -235,6 +234,22 @@ interface PreviewData {
   tasks: PreviewTask[];
 }
 
+/**
+ * 0.3.3: empty checklist lines CREATED from the board (context-menu insert)
+ * stay visible and editable even when「空清单项处理」= exclude — the exclusion
+ * is only meant for empty items that ALREADY exist in the source note.
+ * Keyed by file path, values are 0-based line numbers. Lines whose text the
+ * user has filled in are pruned lazily on the next preview load.
+ */
+const MANUAL_EMPTY = new Map<string, Set<number>>();
+
+/** Register a just-inserted empty checklist line as an exclusion exception. */
+function rememberManualEmpty(path: string, line: number): void {
+  let set = MANUAL_EMPTY.get(path);
+  if (!set) { set = new Set<number>(); MANUAL_EMPTY.set(path, set); }
+  set.add(line);
+}
+
 async function loadPreview(
   app: App,
   link: string,
@@ -256,8 +271,20 @@ async function loadPreview(
         ? tasksInBlock(doc.outline.root, r.range.start, r.range.end)
         : tasksInRange(doc.outline.root, r.range.start, r.range.end);
     const lines = doc.text.split(/\r?\n/);
+    // 0.3.3: lazily prune manual-empty marks — a line that no longer holds a
+    // bare checklist item (user typed text, or the line moved) loses its pass.
+    const manual = MANUAL_EMPTY.get(file.path);
+    if (manual) {
+      const bareTask = /^\s*[-*+]\s+\[[ xX\/\-?>!]\]\s*$/;
+      for (const ln of Array.from(manual)) {
+        if (ln < 0 || ln >= lines.length || !bareTask.test(lines[ln])) manual.delete(ln);
+      }
+      if (!manual.size) MANUAL_EMPTY.delete(file.path);
+    }
+    const isManualEmpty = (ln: number): boolean => !!(manual && manual.has(ln));
     // "exclude" drops items with no text, but keeps their children by lifting
-    // them one level up so nothing else silently disappears.
+    // them one level up so nothing else silently disappears. Manually created
+    // empty items (board inserts) are EXEMPT so they stay visible/editable.
     const conv = (list: TaskItem[], parent?: PreviewTask): PreviewTask[] => {
       const out: PreviewTask[] = [];
       for (const t of list) {
@@ -273,7 +300,7 @@ async function loadPreview(
           parent,
         };
         node.children = conv(t.children, node);
-        if (mode === "exclude" && !t.text.trim()) {
+        if (mode === "exclude" && !t.text.trim() && !isManualEmpty(t.line)) {
           for (const child of node.children) out.push(child);
           continue;
         }
@@ -1061,8 +1088,6 @@ class BoardView extends ItemView {
       link: file.path,
       label: sub.heading ? sub.heading : sub.block ? "^" + sub.block : file.basename,
     });
-    // 0.2.6: remember the note the ⇄ swap button should target.
-    this.plugin.lastNotePath = file.path;
     const leaf = this.app.workspace.getLeaf(true);
     try {
       const state: Record<string, unknown> = {};
@@ -1123,12 +1148,23 @@ class BoardView extends ItemView {
     const fold = bar.createEl("button", { cls: "tlb-btn tlb-fold-btn", text: "⇱ 折叠全部" });
     fold.title = "一键折叠全部项目和任务（可绑定快捷键：折叠/展开全部项目和任务）";
     fold.onclick = () => void this.plugin.toggleAllPanels();
-    // 0.2.4: desktop-only swap button — flip board/note left-right split.
-    if (getSwapButton(this.plugin.settings)) {
-      const swap = bar.createEl("button", { cls: "tlb-btn tlb-swap-btn", text: "⇄ 对调" });
-      swap.title = "与旁边分屏的笔记左右对调位置（仅电脑端）";
-      swap.onclick = () => void this.plugin.swapWithNote();
-    }
+    // 0.3.4: 关联 toggle — replaces the removed ⇄ swap button. It mirrors the
+    // settings switch linkNoteTask: ON = plain "关联"; OFF = struck-through,
+    // dimmed "关联" (reads as 不关联). Same data field, two ways to flip it.
+    const linkBtn = bar.createEl("button", { cls: "tlb-btn tlb-link-btn", text: "关联" });
+    const paintLinkBtn = (): void => {
+      const on = getLinkNoteTask(this.plugin.settings);
+      linkBtn.classList.toggle("tlb-link-on", on);
+      linkBtn.classList.toggle("tlb-link-off", !on);
+      linkBtn.title = on
+        ? "任务笔记与任务项关联：已开启——分屏时点击笔记里的任务行，看板自动定位高亮。点击关闭"
+        : "任务笔记与任务项关联：已关闭。点击开启";
+    };
+    paintLinkBtn();
+    linkBtn.onclick = () => {
+      this.plugin.settings.linkNoteTask = !getLinkNoteTask(this.plugin.settings);
+      void this.plugin.save().then(paintLinkBtn);
+    };
     // 0.1.6: whole-board search (project name / note / task text / note lines).
     const search = bar.createEl("input", { cls: "tlb-search", type: "search" });
     search.placeholder = "搜索项目 / 任务 / 备注关键词";
@@ -2281,8 +2317,6 @@ class BoardView extends ItemView {
     }
     // 0.2.1: remember the destination so 返回前一位置 can come back here.
     this.pushNav({ link: pv.file.path, line: task.line, label: task.text || "第 " + (task.line + 1) + " 行" });
-    // 0.2.6: ⇄ swaps with this note, not an arbitrary neighbouring pane.
-    this.plugin.lastNotePath = pv.file.path;
     const leaf = this.app.workspace.getLeaf(true);
     try {
       // eState.line is 0-based in Obsidian's editor state.
@@ -2392,12 +2426,19 @@ class BoardView extends ItemView {
     // 0.3.0: when the insertion point directly follows a note block, the new
     // list item must be separated from it by a blank line (gogoga rule);
     // reuse an existing blank line instead of stacking two.
+    let insertAt = at;
     if (at > 0 && isNoteLine(full[at - 1])) {
-      if (full[at] !== undefined && full[at].trim() === "") full.splice(at + 1, 0, newIndent + "- [ ] ");
-      else full.splice(at, 0, "", newIndent + "- [ ] ");
-    } else {
-      full.splice(at, 0, newIndent + "- [ ] ");
+      if (full[at] !== undefined && full[at].trim() === "") {
+        insertAt = at + 1;
+      } else {
+        full.splice(at, 0, "");
+        insertAt = at + 1;
+      }
     }
+    full.splice(insertAt, 0, newIndent + "- [ ] ");
+    // 0.3.3: the freshly created EMPTY item is exempt from「空清单项处理」=
+    // exclude, so it stays on the board for the user to type into.
+    if (pv.file) rememberManualEmpty(pv.file.path, insertAt);
     try {
       await this.app.vault.modify(pv.file, full.join(nl));
     } catch (_e) {
@@ -2406,7 +2447,7 @@ class BoardView extends ItemView {
     }
     pv.text = full.join(nl);
     clearDocCache(pv.file.path);
-    this.pendingEdit = { id, line: at };
+    this.pendingEdit = { id, line: insertAt };
     this.previews.clear();
     await this.plugin.refreshViews();
   }
@@ -3392,22 +3433,11 @@ class TaskListSettingTab extends PluginSettingTab {
       });
     new Setting(containerEl)
       .setName("任务笔记与任务项关联")
-      .setDesc("开启后，在看板与源笔记左右分屏时，点击笔记里某个任务所在行，看板会自动展开并高亮对应任务。")
+      .setDesc("开启后，在看板与源笔记左右分屏时，点击笔记里某个任务所在行，看板会自动展开并高亮对应任务。看板工具栏的「关联」按钮是同一开关的快捷切换（0.3.4 起）。")
       .addToggle((t) => {
         t.setValue(getLinkNoteTask(this.plugin.settings));
         t.onChange(async (v) => {
           this.plugin.settings.linkNoteTask = v;
-          await this.plugin.save();
-        });
-        return t;
-      });
-    new Setting(containerEl)
-      .setName("显示左右对调按钮")
-      .setDesc("开启后，看板工具栏显示「⇄ 对调」按钮，可与旁边分屏的笔记左右交换位置（仅电脑端）。")
-      .addToggle((t) => {
-        t.setValue(getSwapButton(this.plugin.settings));
-        t.onChange(async (v) => {
-          this.plugin.settings.swapButton = v;
           await this.plugin.save();
           await this.plugin.refreshViews();
         });
@@ -3465,8 +3495,6 @@ export default class TaskListPlugin extends Plugin {
   private syncTimer: number | null = null;
   /** 0.2.1: recent jump destinations for 右键 → 返回前一位置 (newest last). */
   navHistory: Array<{ link: string; line?: number; label: string }> = [];
-  /** 0.2.6: most recently jumped/clicked note — the ⇄ swap target. */
-  lastNotePath: string | null = null;
 
   async onload(): Promise<void> {
     try {
@@ -3611,8 +3639,6 @@ export default class TaskListPlugin extends Plugin {
       clicked = node ? node.textContent || "" : target.textContent || "";
     }
     const path = file.path;
-    // 0.2.6: remember the pane's note so ⇄ swaps with THIS note.
-    this.lastNotePath = path;
     const raw = await this.app.vault.cachedRead(file);
     const at = matchNoteLineByText(String(raw).split(/\r?\n/), clicked, near);
     let revealed = false;
@@ -3688,84 +3714,6 @@ export default class TaskListPlugin extends Plugin {
 
   /** 0.2.4: text shown on each board view's own collapse FAB. */
   collapseFabText = "⇱";
-
-  /**
-   * 0.2.5: swap the board tab group with the note tab group in the same
-   * WorkspaceSplit. Obsidian stores pane order in `split.children` (an array
-   * of WorkspaceTabs), so DOM-only reordering is reverted on the next layout
-   * update. Swap the internal children first — the same technique used by
-   * community tab-swap plugins — then mirror it in the DOM for an instant
-   * visual flip. `revealLeaf` keeps the board active after the swap.
-   */
-  async swapWithNote(): Promise<boolean> {
-    const views = this.boardViews();
-    if (!views.length) { new Notice("请先打开任务看板"); return false; }
-    type LooseLeaf = { containerEl?: HTMLElement; parent?: any };
-    const boardLeaf = views[0].leaf as unknown as LooseLeaf | null;
-    const boardEl = boardLeaf && boardLeaf.containerEl;
-    if (!boardEl || !boardEl.parentElement) { new Notice("未找到看板所在面板"); return false; }
-    const ws = this.app.workspace as unknown as {
-      getLeavesOfType?: (t: string) => LooseLeaf[];
-      revealLeaf?: (l: unknown) => void;
-    };
-    const markdownLeaves = typeof ws.getLeavesOfType === "function"
-      ? (ws.getLeavesOfType("markdown") || []) : [];
-    const boardTabs = boardLeaf ? boardLeaf.parent : null;
-    const boardSplit = boardTabs && boardTabs.parent;
-    // 0.2.6: target the most recently jumped/clicked note first; only fall
-    // back to an arbitrary sibling when there is no recorded destination.
-    const wanted = this.lastNotePath;
-    const viewPath = (l: LooseLeaf): string => {
-      const f = l && (l as any).view && (l as any).view.file;
-      return f && typeof f.path === "string" ? f.path : "";
-    };
-    const candidates = markdownLeaves.filter((l) => l && l !== boardLeaf && l.containerEl);
-    const noteLeaf = (wanted
-      ? candidates.find((l) => viewPath(l) === wanted)
-      : null)
-      || candidates.find((l) => !boardSplit || !l.parent || l.parent.parent === boardSplit)
-      || candidates[0]
-      || null;
-    const noteEl = (noteLeaf && noteLeaf.containerEl)
-      || (Array.from(boardEl.parentElement.children).find(
-        (el) => el !== boardEl && el.classList && el.classList.contains("workspace-leaf")
-      ) as HTMLElement | undefined) || null;
-    if (!noteEl) { new Notice("旁边没有可交换的笔记标签页"); return false; }
-
-    const noteTabs = noteLeaf ? noteLeaf.parent : null;
-    if (boardTabs && noteTabs && Array.isArray(boardTabs.children) && Array.isArray(noteTabs.children)) {
-      if (boardTabs === noteTabs) {
-        // Same tab group: swap the two leaves (tab order) instead.
-        const ci = boardTabs.children.indexOf(boardLeaf);
-        const cj = boardTabs.children.indexOf(noteLeaf);
-        if (ci >= 0 && cj >= 0) {
-          [boardTabs.children[ci], boardTabs.children[cj]] = [boardTabs.children[cj], boardTabs.children[ci]];
-        }
-      } else {
-        const split = boardTabs.parent;
-        if (split && Array.isArray(split.children)) {
-          const i = split.children.indexOf(boardTabs);
-          const j = split.children.indexOf(noteTabs);
-          if (i >= 0 && j >= 0) {
-            [split.children[i], split.children[j]] = [split.children[j], split.children[i]];
-          }
-          if (typeof split.recomputeChildrenDimensions === "function") split.recomputeChildrenDimensions();
-        }
-      }
-      if (typeof boardTabs.recomputeChildrenDimensions === "function") boardTabs.recomputeChildrenDimensions();
-      if (noteTabs !== boardTabs && typeof noteTabs.recomputeChildrenDimensions === "function") {
-        noteTabs.recomputeChildrenDimensions();
-      }
-    }
-    if (noteEl.parentElement === boardEl.parentElement) {
-      const parent = boardEl.parentElement as HTMLElement;
-      parent.insertBefore(noteEl, boardEl);
-      parent.insertBefore(boardEl, noteEl.nextSibling);
-    }
-    if (typeof ws.revealLeaf === "function" && boardLeaf) ws.revealLeaf(boardLeaf);
-    new Notice("已对调看板与" + (wanted ? "最近定位的笔记" : "笔记") + "位置");
-    return true;
-  }
 
   /** 0.2.1: public — the refresh button collapses every board view. */
   boardViews(): BoardView[] {
