@@ -69,6 +69,8 @@ export interface BoardSettings {
   sortDoneLast?: boolean;
   /** 0.2.2: hide completed task rows everywhere; only pending tasks show. */
   hideCompleted?: boolean;
+  /** 0.2.9: collapse FAB position relative to the board view container (px). */
+  fabPos?: { left: number; top: number } | null;
   /** 0.0.9: expand a whole-note child into nested markdown-heading children. */
   expandHeadings?: boolean;
   /** 0.0.9: tasks repeated in the pinned summary. */
@@ -120,6 +122,10 @@ export interface BoardSettings {
   barColorTodo?: string;
   /** 0.2.3: board font size in px (12–24). */
   fontSize?: number;
+  /** 0.2.4: clicking a source-note task line reveals the matching board task. */
+  linkNoteTask?: boolean;
+  /** 0.2.4: show a desktop-only swap button to flip board/note split panes. */
+  swapButton?: boolean;
 }
 
 /** A deleted project kept in the trash with the time of deletion. */
@@ -151,6 +157,7 @@ export function makeSettings(): BoardSettings {
     emptyTaskMode: "include",
     sortDoneLast: false,
     hideCompleted: false,
+    fabPos: null,
     expandHeadings: false,
     pinned: [],
     headingBefore: null,
@@ -171,7 +178,17 @@ export function makeSettings(): BoardSettings {
     barColorDone: DEFAULT_BAR_DONE,
     barColorTodo: DEFAULT_BAR_TODO,
     fontSize: DEFAULT_FONT_SIZE,
+    linkNoteTask: false,
+    swapButton: true,
   };
+}
+
+export function getLinkNoteTask(s: BoardSettings): boolean {
+  return s.linkNoteTask === true;
+}
+
+export function getSwapButton(s: BoardSettings): boolean {
+  return s.swapButton !== false; // default ON
 }
 
 /** Parse #rgb / #rrggbb / rgb(r,g,b) into clamped 0-255 channels. */
@@ -230,6 +247,17 @@ export function getSortDoneLast(s: BoardSettings): boolean {
 /** 0.2.2: only pending (unchecked) tasks are drawn; done rows are hidden. */
 export function getHideCompleted(s: BoardSettings): boolean {
   return s.hideCompleted === true;
+}
+
+/** 0.2.9: remembered collapse-FAB position, or null when docked (bottom-right). */
+export function getFabPos(s: BoardSettings): { left: number; top: number } | null {
+  const p = s.fabPos;
+  return p && Number.isFinite(p.left) && Number.isFinite(p.top) ? { left: p.left, top: p.top } : null;
+}
+
+/** 0.2.9: store the FAB position after a drag (rounded, finite-checked). */
+export function setFabPos(s: BoardSettings, left: number, top: number): void {
+  if (Number.isFinite(left) && Number.isFinite(top)) s.fabPos = { left: Math.round(left), top: Math.round(top) };
 }
 
 export function getExpandHeadings(s: BoardSettings): boolean {
@@ -519,6 +547,13 @@ export function normalizeSettings(raw: unknown): BoardSettings {
   out.sortDoneLast = (raw as { sortDoneLast?: unknown }).sortDoneLast === true;
   // 0.2.2: plain boolean, default OFF.
   out.hideCompleted = (raw as { hideCompleted?: unknown }).hideCompleted === true;
+  // 0.2.9: FAB position — kept only when both coordinates are finite numbers.
+  const rawFab = (raw as { fabPos?: unknown }).fabPos;
+  out.fabPos = rawFab && typeof rawFab === "object"
+    && Number.isFinite((rawFab as { left?: unknown }).left as number)
+    && Number.isFinite((rawFab as { top?: unknown }).top as number)
+    ? { left: (rawFab as { left: number }).left, top: (rawFab as { top: number }).top }
+    : null;
   out.expandHeadings = (raw as { expandHeadings?: unknown }).expandHeadings === true;
   const seenOther = new Set<string>();
   const rawBefore = (raw as { headingBefore?: unknown }).headingBefore;
@@ -612,6 +647,10 @@ export function normalizeSettings(raw: unknown): BoardSettings {
       out.pinned!.push(ref);
     }
   }
+  const linkNote = (raw as { linkNoteTask?: unknown }).linkNoteTask;
+  out.linkNoteTask = linkNote === true;
+  const swapBtn = (raw as { swapButton?: unknown }).swapButton;
+  out.swapButton = swapBtn !== false;
   const rawOrders = (raw as { taskOrder?: unknown }).taskOrder;
   if (rawOrders && typeof rawOrders === "object") {
     for (const [key, value] of Object.entries(rawOrders as Record<string, unknown>)) {
