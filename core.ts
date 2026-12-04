@@ -1410,3 +1410,181 @@ export function renameKeyInNotes(notes: string[], from: string, to: string): str
     return lead + to + m[2] + m[3];
   });
 }
+
+// ================================================================== //
+// 0.2.4 — gogoga note editing + note/task line association (pure logic)
+// ================================================================== //
+
+/** Leading indent + optional gogoga "> " quote prefix of a note line. */
+export function noteLinePrefix(raw: string): string {
+  const m = /^(\s*(?:>\s?)?)/.exec(String(raw ?? ""));
+  return m ? m[1] : "";
+}
+
+/** Prefix for a NEW note line: task indent + one indent unit + "> ". */
+export function noteFallbackPrefix(taskRaw: string): string {
+  const lead = /^(\s*)/.exec(String(taskRaw ?? ""));
+  const indent = lead ? lead[1] : "";
+  const unit = indent.indexOf("\t") >= 0 ? "\t" : "  ";
+  return indent + unit + "> ";
+}
+
+/**
+ * Replace a task's gogoga note lines in one source text. Existing note lines
+ * keep their own prefix; surplus old lines are removed, extra new lines are
+ * inserted after the last replaced line. CRLF / LF is preserved.
+ */
+export function applyNoteLines(
+  text: string,
+  taskLine: number,
+  noteLines: number[],
+  newNotes: string[],
+  fallbackPrefix: string
+): { text: string; lines: number[] } {
+  const nl = text.indexOf("\r\n") >= 0 ? "\r\n" : "\n";
+  const lines = text.split(/\r?\n/);
+  const sorted = (Array.isArray(noteLines) ? noteLines : [])
+    .filter((n) => Number.isInteger(n) && n >= 0 && n < lines.length)
+    .sort((a, b) => a - b);
+  const fresh = (Array.isArray(newNotes) ? newNotes : []).map((s) => String(s ?? ""));
+  const common = Math.min(sorted.length, fresh.length);
+  const prefixes: string[] = [];
+  for (let i = 0; i < fresh.length; i += 1) {
+    if (i < sorted.length) {
+      prefixes.push(noteLinePrefix(lines[sorted[i]]));
+    } else if (sorted.length > 0) {
+      // Extra lines follow the LAST existing note line's prefix (style consistency).
+      prefixes.push(noteLinePrefix(lines[sorted[sorted.length - 1]]));
+    } else {
+      prefixes.push(fallbackPrefix);
+    }
+  }
+  // Replace overlapping lines from the back so earlier indices stay valid.
+  for (let i = common - 1; i >= 0; i -= 1) {
+    lines[sorted[i]] = prefixes[i] + fresh[i];
+  }
+  // Drop surplus old note lines (descending).
+  for (let i = sorted.length - 1; i >= common; i -= 1) {
+    lines.splice(sorted[i], 1);
+  }
+  // Insert extra new lines after the last replaced line (or after the task).
+  const extra = fresh.slice(common);
+  if (extra.length) {
+    const at = common > 0 ? sorted[common - 1] + 1 : Math.min(taskLine + 1, lines.length);
+    const block = extra.map((s, i) => prefixes[common + i] + s);
+    for (let i = block.length - 1; i >= 0; i -= 1) lines.splice(at, 0, block[i]);
+  }
+  const start = common > 0 ? sorted[0] : Math.min(taskLine + 1, lines.length);
+  const outLines: number[] = [];
+  for (let i = 0; i < fresh.length; i += 1) outLines.push(start + i);
+  // 0.3.0 (gogoga compat): a note block must be followed by a BLANK line —
+  // without it the next list item gets glued to the blockquote, which breaks
+  // both child-list creation and rendering in gogoga mindmap notes. Append
+  // one whenever a non-empty line directly follows the block.
+  if (fresh.length > 0) {
+    const end = start + fresh.length - 1;
+    if (end + 1 < lines.length && lines[end + 1].trim() !== "") lines.splice(end + 1, 0, "");
+  }
+  return { text: lines.join(nl), lines: outLines };
+}
+
+/** Nearest task line at or before `line` (used by note -> task association). */
+export function nearestTaskLine(taskLines: number[], line: number): number | null {
+  let best: number | null = null;
+  const at = Math.floor(Number(line) || 0);
+  for (const n of Array.isArray(taskLines) ? taskLines : []) {
+    if (Number.isInteger(n) && n <= at && (best === null || n > best)) best = n;
+  }
+  return best;
+}
+
+/**
+ * 0.2.5: normalize a markdown source line or rendered DOM text so a clicked
+ * list item can be matched back to its source line in both live preview and
+ * reading mode. Strips list/quote markers, checkboxes, block ids and links.
+ */
+export function normalizeNoteMatchText(raw: string): string {
+  let s = String(raw ?? "").replace(/\r/g, "");
+  for (let i = 0; i < 6; i += 1) {
+    const next = s.replace(/^\s*(?:[-*+]\s+|>\s?|\d+[.)]\s+|\[[ xX]\]\s*)/, "");
+    if (next === s) break;
+    s = next;
+  }
+  s = s.replace(/\^[\w-]+\s*$/, "");
+  s = s.replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2");
+  s = s.replace(/\[\[([^\]]+)\]\]/g, "$1");
+  s = s.replace(/[*_`~]/g, "");
+  return s.trim();
+}
+
+/**
+ * 0.2.5: resolve the 0-based source line of the text a user clicked.
+ * `near` (cursor line) is checked first with a small tolerance to avoid
+ * cursor-timing errors, then the whole note is searched. Rendered parent list
+ * items may include their children's text, hence the prefix fallback.
+ */
+export function matchNoteLineByText(lines: string[], clicked: string, near?: number | null): number | null {
+  const needle = normalizeNoteMatchText(clicked);
+  if (!needle) return null;
+  const norm = (Array.isArray(lines) ? lines : []).map((s) => normalizeNoteMatchText(s));
+  const hit = (i: number): boolean => {
+    const n = norm[i];
+    if (!n) return false;
+    if (n === needle) return true;
+    // Two CJK characters already carry meaning; keep the floor low enough
+    // for short Chinese task names while exact equality still wins.
+    if (needle.length < 2 || n.length < 2) return false;
+    return needle.startsWith(n) || n.startsWith(needle);
+  };
+  if (typeof near === "number" && Number.isFinite(near) && near >= 0) {
+    const at = Math.floor(near);
+    for (let d = 0; d <= 3; d += 1) {
+      for (const i of d === 0 ? [at] : [at - d, at + d]) {
+        if (i >= 0 && i < norm.length && hit(i)) return i;
+      }
+    }
+  }
+  for (let i = 0; i < norm.length; i += 1) if (hit(i)) return i;
+  return null;
+}
+
+/**
+ * 0.2.6: pick the candidate task text that best matches text clicked in a
+ * markdown pane. Exact match wins, then prefix, then longest shared prefix.
+ * Used when line/path resolution fails (reading mode, stale metadata).
+ */
+export function bestTextMatch(candidates: string[], clicked: string): number | null {
+  const needle = normalizeNoteMatchText(clicked);
+  if (!needle) return null;
+  const norm = (Array.isArray(candidates) ? candidates : []).map((s) => normalizeNoteMatchText(s));
+  let best: number | null = null;
+  let bestScore = -1;
+  for (let i = 0; i < norm.length; i += 1) {
+    const n = norm[i];
+    if (!n) continue;
+    let score = 0;
+    if (n === needle) score = 1000;
+    else if (n.startsWith(needle) || needle.startsWith(n)) score = 500 + Math.min(n.length, needle.length);
+    else {
+      let k = 0;
+      while (k < n.length && k < needle.length && n[k] === needle[k]) k += 1;
+      if (k >= 2) score = k;
+      // 0.2.6: rendered text often drops/reorders markers. Fall back to the
+      // share of clicked characters present in the candidate (multiset), so
+      // a paraphrased task still matches while unrelated text does not.
+      const a = Array.from(needle).filter((c) => !/\s/.test(c));
+      const b = Array.from(n).filter((c) => !/\s/.test(c));
+      const pool = new Map<string, number>();
+      for (const c of b) pool.set(c, (pool.get(c) || 0) + 1);
+      let same = 0;
+      for (const c of a) {
+        const left = pool.get(c) || 0;
+        if (left > 0) { same += 1; pool.set(c, left - 1); }
+      }
+      const ratio = a.length ? same / a.length : 0;
+      if (ratio >= 0.5) score = Math.max(score, Math.floor(ratio * 100));
+    }
+    if (score > 0 && score > bestScore) { bestScore = score; best = i; }
+  }
+  return best;
+}
