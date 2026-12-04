@@ -9,6 +9,7 @@
 import {
   App,
   ItemView,
+  MarkdownView,
   Menu,
   Modal,
   Notice,
@@ -22,10 +23,15 @@ import {
   DoneNode,
   Outline,
   TaskItem,
+  applyNoteLines,
+  bestTextMatch,
   compactNumber,
   countTasks,
   headingName,
   headingTree,
+  matchNoteLineByText,
+  nearestTaskLine,
+  noteFallbackPrefix,
   parseLink,
   parseLinks,
   parseOutline,
@@ -49,6 +55,8 @@ import {
   getArchived,
   getDeleted,
   getEmptyTaskMode,
+  getFabPos,
+  setFabPos,
   getNoAggregateChildren,
   getExclusiveExpand,
   getExpandHeadings,
@@ -84,6 +92,8 @@ import {
   pinProject,
   pinTask,
   getFontSize,
+  getLinkNoteTask,
+  getSwapButton,
   pruneDeleted,
   removeProject,
   renameLinkedNotes,
@@ -91,12 +101,10 @@ import {
   reorderPinned,
   relocatePinned,
   restoreArchived,
-  restoreBeforeHeadings,
   restoreDeleted,
   setAutoChildren,
   setTaskOrder,
   shiftProject,
-  snapshotBeforeHeadings,
   toggleCollapsed,
   trashProject,
   unpinById,
@@ -108,7 +116,7 @@ import { DEFAULT_SYNC_NOTE, preserveFrontmatter, serializeMirror } from "./mirro
 
 const VIEW_TYPE = "tasklist-projector-view";
 const CACHE_MS = 30_000;
-/** Body element for the always-visible floating button. */
+/** Body element (kept for modal/DOM lookups). */
 function docBody(): HTMLElement {
   return (globalThis as unknown as { document: Document }).document.body as HTMLElement;
 }
@@ -827,6 +835,118 @@ class ProjectModal extends Modal {
   }
 }
 
+/**
+ * 0.2.4: task note detail window. Browse mode renders gogoga note lines;
+ * double-click (or the 编辑 button) switches to edit mode with auto-save.
+ * Esc and Ctrl/Cmd+Enter both save and close the window.
+ */
+class TaskNoteModal extends Modal {
+  private editing = false;
+  private lastSaved: string | null = null;
+  private area: HTMLTextAreaElement | null = null;
+  constructor(
+    app: App,
+    private heading: string,
+    private lines: string[],
+    private onSave: (lines: string[]) => Promise<void>
+  ) {
+    super(app);
+    // 0.2.5: a task without notes opens straight into edit mode; existing
+    // notes still open in browse mode until double-click / 编辑.
+    this.lines = Array.isArray(lines) ? lines.slice() : [];
+    this.editing = !this.lines.some((l) => String(l ?? "").trim() !== "");
+    this.lastSaved = this.editing ? "" : this.lines.join("\n");
+  }
+
+  onOpen(): void {
+    this.render();
+  }
+
+  private render(): void {
+    const el = this.contentEl;
+    el.empty();
+    el.addClass("tlb-note-modal");
+    el.createEl("h2", { text: this.heading || "任务备注" });
+    const hint = el.createDiv({ cls: "tlb-hint", text: "双击备注或点「编辑」进入编辑；编辑时自动保存，Esc / Ctrl+Enter 保存并关闭。" });
+
+    if (!this.editing) {
+      const box = el.createDiv({ cls: "tlb-note-box" });
+      if (!this.lines.length) {
+        box.createDiv({ cls: "tlb-hint", text: "（还没有备注，点「编辑」添加）" });
+      } else {
+        for (const line of this.lines) box.createDiv({ cls: "tlb-note-line", text: line });
+      }
+      box.ondblclick = () => this.beginEdit();
+      const bar = el.createDiv({ cls: "tlb-modal-btns" });
+      const edit = bar.createEl("button", { text: "编辑" });
+      edit.onclick = () => this.beginEdit();
+      const close = bar.createEl("button", { text: "关闭" });
+      close.onclick = () => this.close();
+      hint.textContent = "双击备注或点「编辑」进入编辑；编辑时自动保存，Esc / Ctrl+Enter 保存并关闭。";
+      return;
+    }
+
+    const area = el.createEl("textarea", { cls: "tlb-note-area" }) as HTMLTextAreaElement;
+    area.value = this.lines.join("\n");
+    area.rows = Math.max(4, Math.min(20, this.lines.length + 2));
+    this.area = area;
+    const state = el.createDiv({ cls: "tlb-hint", text: "编辑中…（自动保存）" });
+    area.oninput = () => {
+      this.lines = String(area.value || "").split(/\r?\n/);
+      state.textContent = "已修改，自动保存中…";
+      void this.save(true).then(() => { state.textContent = "已自动保存"; });
+    };
+    area.onkeydown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        void this.saveAndClose();
+      } else if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
+        ev.preventDefault();
+        void this.saveAndClose();
+      }
+    };
+    // 0.2.5: keep a way out for a first-time note that opened in edit mode.
+    const bar = el.createDiv({ cls: "tlb-modal-btns" });
+    const done = bar.createEl("button", { text: "完成" });
+    done.onclick = () => void this.saveAndClose();
+    area.focus();
+  }
+
+  private beginEdit(): void {
+    this.editing = true;
+    this.render();
+  }
+
+  /** Write lines back to the source note; skip only unchanged snapshots. */
+  private async save(silent: boolean): Promise<void> {
+    const snapshot = this.lines.join("\n");
+    if (this.lastSaved === snapshot) return;
+    try {
+      await this.onSave(this.lines.slice());
+      this.lastSaved = snapshot;
+    } catch (_e) {
+      if (!silent) new Notice("备注保存失败");
+    }
+  }
+
+  private async saveAndClose(): Promise<void> {
+    if (this.area) {
+      this.lines = String(this.area.value || "").split(/\r?\n/);
+    }
+    try {
+      await this.onSave(this.lines.slice());
+    } catch (_e) {
+      new Notice("备注保存失败");
+    }
+    this.lastSaved = String(this.lines.join("\n"));
+    this.close();
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
 // ------------------------------------------------------------------ //
 // table view
 // ------------------------------------------------------------------ //
@@ -856,10 +976,14 @@ class BoardView extends ItemView {
   /** 0.1.7: last computed hits, reused when the user flips pages. */
   private searchHits: Array<{
     kind: "project" | "task"; label: string; detail: string;
-    projectId: string; line: number; task: PreviewTask | null;
+    projectId: string; line: number; task: PreviewTask | null; notePath: string;
   }> = [];
   /** Newly inserted empty line: keep it visible and open its editor once. */
   private pendingEdit: { id: string; line: number } | null = null;
+  /** 0.2.6: search/note jump — keep one target row visible even if done. */
+  private revealLine: { id: string; line: number; text: string } | null = null;
+  /** 0.2.7: single deadline that owns the reveal window (see armReveal). */
+  private revealTimer: number | null = null;
   constructor(leaf: WorkspaceLeaf, private plugin: TaskListPlugin) {
     super(leaf);
   }
@@ -937,6 +1061,8 @@ class BoardView extends ItemView {
       link: file.path,
       label: sub.heading ? sub.heading : sub.block ? "^" + sub.block : file.basename,
     });
+    // 0.2.6: remember the note the ⇄ swap button should target.
+    this.plugin.lastNotePath = file.path;
     const leaf = this.app.workspace.getLeaf(true);
     try {
       const state: Record<string, unknown> = {};
@@ -968,7 +1094,9 @@ class BoardView extends ItemView {
       this.previews.clear();
       // 0.2.1: refresh re-derives heading children (merge-style, memory-aware)
       // and returns the board to the all-collapsed initial state.
-      await this.plugin.rederiveAll();
+      // 0.2.8: was `rederiveAll()` — a method that does not exist on the
+      // plugin, so every click threw and refresh silently did NOTHING.
+      await this.plugin.rederiveHeadingTrees();
       for (const v of this.plugin.boardViews()) v.collapseAll();
       await this.plugin.save();
       await this.render();
@@ -995,6 +1123,12 @@ class BoardView extends ItemView {
     const fold = bar.createEl("button", { cls: "tlb-btn tlb-fold-btn", text: "⇱ 折叠全部" });
     fold.title = "一键折叠全部项目和任务（可绑定快捷键：折叠/展开全部项目和任务）";
     fold.onclick = () => void this.plugin.toggleAllPanels();
+    // 0.2.4: desktop-only swap button — flip board/note left-right split.
+    if (getSwapButton(this.plugin.settings)) {
+      const swap = bar.createEl("button", { cls: "tlb-btn tlb-swap-btn", text: "⇄ 对调" });
+      swap.title = "与旁边分屏的笔记左右对调位置（仅电脑端）";
+      swap.onclick = () => void this.plugin.swapWithNote();
+    }
     // 0.1.6: whole-board search (project name / note / task text / note lines).
     const search = bar.createEl("input", { cls: "tlb-search", type: "search" });
     search.placeholder = "搜索项目 / 任务 / 备注关键词";
@@ -1009,6 +1143,19 @@ class BoardView extends ItemView {
     // 0.1.7: the native "x" on type=search fires `search` (and sometimes not
     // `input`) — handle both so clearing the keyword hides the result strip.
     search.onsearch = onSearchInput;
+    // 0.2.9: an explicit × after the keyword box clears it in one click
+    // (the native search-x is unreliable across themes). Hidden when empty.
+    const clearBtn = bar.createEl("button", {
+      cls: "tlb-op tlb-search-clear", text: "×",
+      title: "清空搜索关键词并隐藏搜索结果",
+    });
+    clearBtn.onclick = () => {
+      search.value = "";
+      this.searchText = "";
+      this.searchPage = 0;
+      void this.runSearch("");
+    };
+    if (!this.searchText.trim()) clearBtn.addClass("tlb-search-clear-off");
 
     // 0.1.7: results strip sits directly UNDER the toolbar, above the table.
     const searchResults = el.createDiv({ cls: "tlb-search-results" });
@@ -1222,7 +1369,11 @@ class BoardView extends ItemView {
           // 0.1.8: with「父级不汇总全部子任务」on, a parent WITH children draws
           // no merged pane at all — only its sub-project rows below (each one
           // expands into its own task list). A childless parent keeps its pane.
-          const hideMerged = getNoAggregateChildren(this.plugin.settings) && item.children.length > 0;
+          // 0.2.7: EXCEPT for the one render that reveals a search/jump target
+          // inside this very pane — without it the jump target row cannot
+          // exist and every search jump to a parent-owned task fails.
+          const revealForced = !!(this.revealLine && this.revealLine.id === item.id);
+          const hideMerged = getNoAggregateChildren(this.plugin.settings) && item.children.length > 0 && !revealForced;
           if (!hideMerged) {
             if (item.children.length) {
               const sources = await this.collectAggregateSources(item);
@@ -1243,6 +1394,99 @@ class BoardView extends ItemView {
         text: "还没有项目。点上方「＋ 添加项目」，或在 设置 → 第三方插件 → Task List Projector 中设置页添加。",
       });
     }
+    // 0.2.9 / 0.3.2: the FAB docks to the VIEW CONTAINER (not the scrolling
+    // content). Two round nodes joined by a slim waist (a figure-8): the left
+    // node collapses everything; hovering the FAB expands it horizontally and
+    // reveals the right node = back to board top. Draggable + remembered.
+    // Exactly one per board view: any stale copy is removed first.
+    const host = this.containerEl as HTMLElement;
+    const staleFab = host.querySelector("button.tlb-fab");
+    if (staleFab) staleFab.remove();
+    const fab = host.createEl("button", {
+      cls: "tlb-fab",
+      title: "折叠圆：一键折叠全部项目和任务（全部折叠时再点则全部展开）。悬停横向展开，右侧圆＝返回看板顶部。按住可拖动调整位置（自动记忆）",
+    });
+    fab.createEl("span", { cls: "tlb-fab-node tlb-fab-fold", text: this.plugin.collapseFabText });
+    fab.createEl("span", { cls: "tlb-fab-waist" });
+    fab.createEl("span", { cls: "tlb-fab-node tlb-fab-top", text: "⤒", attr: { "aria-label": "返回顶部" } });
+    if (!host.style.position || host.style.position === "static") host.style.position = "relative";
+    fab.style.touchAction = "none";
+    const applyFabPos = (left: number, top: number): void => {
+      const hw = host.clientWidth;
+      const hh = host.clientHeight;
+      const fw = fab.offsetWidth;
+      const fh = fab.offsetHeight;
+      let l = left;
+      let t = top;
+      if (hw > 0 && hh > 0 && fw > 0 && fh > 0) {
+        l = Math.max(4, Math.min(l, hw - fw - 4));
+        t = Math.max(4, Math.min(t, hh - fh - 4));
+      }
+      fab.style.left = l + "px";
+      fab.style.top = t + "px";
+      fab.style.right = "auto";
+      fab.style.bottom = "auto";
+      fabCurX = l;
+      fabCurY = t;
+    };
+    const savedFab = getFabPos(this.plugin.settings);
+    let fabCurX = 0;
+    let fabCurY = 0;
+    if (savedFab) applyFabPos(savedFab.left, savedFab.top);
+    let fabDragMoved = false;
+    let fabSuppressClick = false;
+    let fabDragging = false;
+    let fabStartX = 0;
+    let fabStartY = 0;
+    let fabBaseX = 0;
+    let fabBaseY = 0;
+    fab.onclick = (ev?: MouseEvent) => {
+      // A real drag ends with a synthetic click — swallow it, do NOT toggle.
+      if (fabSuppressClick) { fabSuppressClick = false; return; }
+      // 0.3.2: clicks dispatch by node — the right (top) circle scrolls the
+      // board back to the top; anything else (left circle, waist) toggles.
+      const t = ev ? (ev.target as HTMLElement | null) : null;
+      if (t && typeof t.closest === "function" && t.closest(".tlb-fab-top")) {
+        this.scrollToBoardTop();
+        return;
+      }
+      void this.plugin.toggleAllPanels();
+    };
+    fab.onpointerdown = (ev: PointerEvent) => {
+      if (ev.button !== 0) return;
+      fabDragging = true;
+      fabDragMoved = false;
+      fabStartX = ev.clientX;
+      fabStartY = ev.clientY;
+      const fr = fab.getBoundingClientRect();
+      const hr = host.getBoundingClientRect();
+      fabBaseX = fr.left - hr.left;
+      fabBaseY = fr.top - hr.top;
+      try {
+        (fab as unknown as { setPointerCapture: (id: number) => void }).setPointerCapture(ev.pointerId);
+      } catch (_e) { /* jsdom / older engines */ }
+    };
+    fab.onpointermove = (ev: PointerEvent) => {
+      if (!fabDragging) return;
+      const dx = ev.clientX - fabStartX;
+      const dy = ev.clientY - fabStartY;
+      if (!fabDragMoved && Math.abs(dx) + Math.abs(dy) < 6) return;
+      fabDragMoved = true;
+      applyFabPos(fabBaseX + dx, fabBaseY + dy);
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+    };
+    const endFabDrag = async (): Promise<void> => {
+      if (!fabDragging) return;
+      fabDragging = false;
+      if (!fabDragMoved) return; // plain click → onclick activates
+      fabDragMoved = false;
+      fabSuppressClick = true;
+      setFabPos(this.plugin.settings, fabCurX, fabCurY);
+      await this.plugin.save();
+    };
+    fab.onpointerup = () => { void endFabDrag(); };
+    fab.onpointercancel = () => { fabDragging = false; };
+
     // A pending new-line edit is consumed by drawPreview; drop any stale one.
     this.pendingEdit = null;
     if (this.searchText.trim()) void this.runSearch(this.searchText);
@@ -1258,6 +1502,12 @@ class BoardView extends ItemView {
     if (!box) return;
     box.empty();
     const q = String(query || "").trim().toLowerCase();
+    // 0.2.9: the toolbar × clears the keyword — keep its visibility in sync.
+    const clearBtn = this.contentEl.querySelector("button.tlb-search-clear") as HTMLElement | null;
+    if (clearBtn) {
+      if (q) clearBtn.removeClass("tlb-search-clear-off");
+      else clearBtn.addClass("tlb-search-clear-off");
+    }
     // 0.1.7: clearing the keyword (typing or the native "x") hides the whole strip.
     if (!q) {
       box.addClass("tlb-search-hidden");
@@ -1267,7 +1517,7 @@ class BoardView extends ItemView {
     }
     const hits: Array<{
       kind: "project" | "task"; label: string; detail: string;
-      projectId: string; line: number; task: PreviewTask | null;
+      projectId: string; line: number; task: PreviewTask | null; notePath: string;
     }> = [];
     // 0.2.3: de-duplicate task hits by note + source line + text. The same
     // task reached via several projects (or a parent aggregate) used to show
@@ -1278,7 +1528,7 @@ class BoardView extends ItemView {
         const name = displayName(item);
         const noteText = (item.link || "").replace(/\[\[|\]\]/g, "");
         if ((name + " " + noteText).toLowerCase().includes(q)) {
-          hits.push({ kind: "project", label: name || "手工行", detail: noteText || "无关联笔记", projectId: item.id, line: -1, task: null });
+          hits.push({ kind: "project", label: name || "手工行", detail: noteText || "无关联笔记", projectId: item.id, line: -1, task: null, notePath: "" });
         }
         const pv = await this.previewFor(item);
         if (pv.file) {
@@ -1298,6 +1548,9 @@ class BoardView extends ItemView {
                 projectId: item.id,
                 line: f.task.line,
                 task: f.task,
+                // 0.2.7: remember the source note so the click can resolve the
+                // project that REALLY owns this line (deepest owner wins).
+                notePath: pv.file ? pv.file.path : "",
               });
             }
           }
@@ -1341,7 +1594,7 @@ class BoardView extends ItemView {
       btn.title = "点击定位到看板位置：" + hit.detail;
       btn.onclick = () => {
         if (hit.kind === "project") void this.focusProject(hit.projectId);
-        else void this.focusTask(hit.projectId, hit.line);
+        else void this.focusSearchHit(hit);
       };
       row.createSpan({ cls: "tlb-hint", text: hit.detail });
       if (hit.kind === "task" && hit.task) {
@@ -1352,6 +1605,21 @@ class BoardView extends ItemView {
         }
       }
     }
+  }
+
+  /**
+   * 0.2.7: stable search jump. The hit's projectId is the project the search
+   * happened to walk first — very often a whole-note parent whose merged pane
+   * is NEVER drawn when「父级不汇总全部子任务」is on, so focusing it can never
+   * find a row (the recurring "search jump does nothing" failure). Resolve the
+   * DEEPEST project whose preview really owns this (note, line) first — its
+   * own panel renders the row — and only fall back to the raw hit id when the
+   * resolution fails.
+   */
+  private async focusSearchHit(hit: { projectId: string; line: number; task: PreviewTask | null; notePath: string }): Promise<void> {
+    const text = hit.task ? hit.task.text : "";
+    if (hit.notePath && (await this.revealNoteLine(hit.notePath, hit.line, text))) return;
+    await this.focusTask(hit.projectId, hit.line, text);
   }
 
   /** Expand ancestors and scroll to a project row without losing the search box. */
@@ -1366,25 +1634,80 @@ class BoardView extends ItemView {
     this.flashOff(target);
   }
 
-  /** Expand the owner project, then scroll+flash its exact task row. */
-  private async focusTask(id: string, line: number): Promise<void> {
-    const changed = this.expandAncestors(id);
+  /**
+   * Expand the owner project, then scroll+flash its exact task row.
+   * 0.2.6: when the task is completed and "hide completed" is on, the row is
+   * not rendered at all — temporarily reveal it for this jump. Also fall back
+   * to matching by task text when the line has drifted after edits.
+   */
+  private async focusTask(id: string, line: number, text?: string): Promise<void> {
+    let changed = this.expandAncestors(id);
+    // 0.2.5: openPreview only flips the task panel; a COLLAPSED owner project
+    // would keep its whole subtree off-screen. Open it before rendering.
+    const self = findItem(this.plugin.settings, id);
+    if (self && self.collapsed) { self.collapsed = false; changed = true; }
     this.openPreview(id);
     if (changed) await this.plugin.save();
+    // 0.2.6: pin the target row visible across this one render.
+    // 0.2.7: the reveal now survives for a short window (single deadline,
+    // armReveal) and drawPreview re-applies the flash class on EVERY render —
+    // a debounced note-refresh repaint right after the jump used to wipe the
+    // highlight and leave the user without any visible landing feedback.
+    this.revealLine = { id, line, text: String(text || "").trim() };
+    this.armReveal();
     await this.render();
     let target = byData(this.contentEl, '.tlb-task-row[data-project="' + id + '"]', "line", line);
     if (!target) {
       // 0.2.3: an aggregate panel tags rows with the SOURCE project id, which
       // differs from the board project clicked in search. Fall back to any
       // task row at the same source line before declaring it stale.
-      const sameLine = Array.from(this.contentEl.querySelectorAll(".tlb-task-row"))
-        .find((el) => (el as HTMLElement).dataset.line === String(line)) as HTMLElement | undefined;
-      if (sameLine) target = sameLine;
+      const rows = Array.from(this.contentEl.querySelectorAll(".tlb-task-row")) as HTMLElement[];
+      target = rows.find((el) => el.dataset.line === String(line)) || null;
+      const wantText = this.revealLine ? this.revealLine.text : "";
+      if (!target && wantText) {
+        // 0.2.6: line drifted — match the normalized task text instead.
+        target = rows.find((el) => (el.dataset.taskText || "") === wantText) || null;
+      }
     }
-    if (!target) { new Notice("已展开项目；该任务行可能已被移动或删除"); return; }
+    if (!target) {
+      // 0.2.7: last resort — flash the project row itself so the jump at
+      // least lands visibly next to the right project instead of only a
+      // Notice with no on-screen feedback.
+      const projRow = byData(this.contentEl, "tr.tlb-row", "id", id);
+      if (projRow) {
+        projRow.addClass("tlb-task-flash");
+        if (typeof projRow.scrollIntoView === "function") projRow.scrollIntoView({ block: "center" });
+        this.flashOff(projRow);
+      }
+      new Notice("已展开项目；该任务行可能已被移动或删除");
+      return;
+    }
     target.addClass("tlb-task-flash");
     if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" });
     this.flashOff(target);
+  }
+
+  /**
+   * 0.2.7: one deadline owns the reveal window. drawPreview re-applies the
+   * flash class at render time while the window is open, so async repaints
+   * cannot wipe the landing highlight; the class removal stays in flashOff.
+   */
+  private armReveal(): void {
+    const win = this.contentEl.ownerDocument.defaultView as
+      (Window & { setTimeout?: (fn: () => void, ms: number) => number; clearTimeout?: (id: number) => void }) | null;
+    if (this.revealTimer !== null && win && typeof win.clearTimeout === "function") {
+      win.clearTimeout(this.revealTimer);
+    }
+    this.revealTimer = null;
+    if (win && typeof win.setTimeout === "function") {
+      this.revealTimer = win.setTimeout(() => {
+        this.revealLine = null;
+        this.revealTimer = null;
+      }, 2200);
+    } else {
+      // No timer capability: fall back to the old one-shot reveal semantics.
+      this.revealLine = null;
+    }
   }
 
   private flashOff(target: HTMLElement): void {
@@ -1393,6 +1716,94 @@ class BoardView extends ItemView {
     if (win && typeof win.setTimeout === "function") {
       win.setTimeout(() => target.removeClass("tlb-task-flash"), 1800);
     }
+  }
+
+  /**
+   * 0.2.4: note -> task association. Given a source path + 0-based line,
+   * find the project whose preview owns that line (project link targets the
+   * note, or a task/its note lines sit on it) and reveal+flash that task.
+   */
+  async revealNoteLine(path: string, line: number, text?: string): Promise<boolean> {
+    const at = Math.floor(Number(line) || 0);
+    const wanted = path ? fileFor(this.app, path, "") : null;
+    // A concrete path that cannot be resolved must not match every project.
+    if (path && !wanted) return false;
+    type RevealHit = { id: string; line: number; score: number; depth: number };
+    let best: RevealHit | null = null;
+    // 0.2.5: rank ALL candidate tasks across projects: exact task line wins,
+    // then a note line, then nearest task. Reveal the task's REAL line — the
+    // clicked line may be a heading/note line with no task row of its own.
+    // 0.2.7: on equal score prefer the DEEPEST project. A whole-note parent
+    // and its section child both contain the exact line, but only the deepest
+    // one renders its own panel when「父级不汇总全部子任务」is on.
+    const consider = (item: ProjectItem, tasks: PreviewTask[], depth: number): void => {
+      // 0.2.7: a subpath link ([[note#heading]]) narrows the range, so on an
+      // equal score the DEEPER subpath project wins — its own panel is the one
+      // that really renders the row when「父级不汇总全部子任务」is on. A flat
+      // whole-note mirror child (0.1.5) adds no specificity and must not steal
+      // the jump from its canonical parent.
+      const specific = String(item.link || "").indexOf("#") >= 0;
+      for (const t of tasks) {
+        const score = t.line === at ? 0
+          : t.noteLines.indexOf(at) >= 0 ? 1
+          : 2 + Math.abs(t.line - at);
+        const cur = best;
+        if (!cur || score < cur.score || (score === cur.score && specific && depth > cur.depth)) {
+          best = { id: item.id, line: t.line, score, depth };
+        }
+        consider(item, t.children || [], depth);
+      }
+    };
+    const walk = async (list: ProjectItem[], depth: number): Promise<void> => {
+      for (const item of list) {
+        if (item.link) {
+          const pv = await this.previewFor(item);
+          if (pv.file && (!wanted || pv.file.path === wanted.path)) consider(item, pv.tasks, depth);
+        }
+        await walk(item.children || [], depth + 1);
+      }
+    };
+    await walk(this.plugin.settings.projects, 0);
+    const hit = best;
+    if (!hit) return false;
+    await this.focusTask(hit.id, hit.line, text);
+    return true;
+  }
+
+  /**
+   * 0.2.6: fallback for note → board linking. When line resolution fails,
+   * find the task whose TEXT best matches the clicked markdown text, then
+   * reveal it with the real owner id (so aggregate panels don't lose it).
+   */
+  async revealNoteText(clicked: string): Promise<boolean> {
+    if (!clicked || !String(clicked).trim()) return false;
+    type Hit = { id: string; line: number; text: string; score: number };
+    let best: Hit | null = null;
+    const consider = (item: ProjectItem, tasks: PreviewTask[]): void => {
+      const texts = tasks.map((t) => t.text);
+      const idx = bestTextMatch(texts, clicked);
+      if (idx !== null && idx >= 0 && idx < tasks.length) {
+        const t = tasks[idx];
+        // Exact/normalized text match scores 0; prefer shortest text (avoid a
+        // parent whose text merely contains the clicked child text).
+        const score = Math.abs(t.text.length - String(clicked).length);
+        const cur = best;
+        if (!cur || score < cur.score) best = { id: item.id, line: t.line, text: t.text, score };
+      }
+      for (const t of tasks) consider(item, t.children || []);
+    };
+    const walk = async (list: ProjectItem[]): Promise<void> => {
+      for (const item of list) {
+        const pv = await this.previewFor(item);
+        consider(item, pv.tasks);
+        await walk(item.children || []);
+      }
+    };
+    await walk(this.plugin.settings.projects);
+    const hit = best;
+    if (!hit) return false;
+    await this.focusTask(hit.id, hit.line, hit.text);
+    return true;
   }
 
   /** Make every ancestor of `id` visible; returns true if anything changed. */
@@ -1685,9 +2096,13 @@ class BoardView extends ItemView {
         await this.render();
       }
     };
+    // 0.3.1: pinned rows are a deliberate EXCEPTION to the display switches —
+    // the user pinned them precisely so they stay visible. Neither
+    // 「隐藏已完成任务」nor「已删除任务不再显示」hides them: a completed pinned
+    // task keeps its full row (text, owner hint) with the checkbox ticked, an
+    // all-done pinned subproject still shows its row, and a stale pin stays
+    // listed (with its × key). The summary stats above already count them all.
     for (const e of entries) {
-      // 0.2.2: completed pinned tasks are hidden as well; stats stay full.
-      if (e.kind === "task" && getHideCompleted(this.plugin.settings) && e.task.done) continue;
       const line = listEl.createDiv({ cls: "tlb-task-row tlb-pinned-task" });
       line.dataset.line = String(e.ref.line);
       const grip = line.createEl("span", { cls: "tlb-grip tlb-task-grip", text: "⠿" });
@@ -1750,10 +2165,26 @@ class BoardView extends ItemView {
             unpinById(this.plugin.settings, e.ref.id);
             void this.plugin.save().then(() => this.render());
           }));
-        menu.addItem((mi) => mi.setTitle("折叠全部项目和任务").setIcon("chevrons-down-up")
-          .onClick(() => void this.plugin.toggleAllPanels()));
-        menu.showAtMouseEvent(ev);
+      menu.addItem((mi) => mi.setTitle("折叠全部项目和任务").setIcon("chevrons-down-up")
+        .onClick(() => void this.plugin.toggleAllPanels()));
+      menu.showAtMouseEvent(ev);
       };
+    }
+  }
+
+  /** 0.3.2: FAB back-to-top — scroll the board's scroll container to the top. */
+  private scrollToBoardTop(): void {
+    const el = this.contentEl as HTMLElement;
+    const targets: HTMLElement[] = [el];
+    if (el.parentElement) targets.push(el.parentElement);
+    for (const c of targets) {
+      try {
+        const api = c as unknown as { scrollTo?: (o: { top: number; behavior?: string }) => void; scrollTop: number };
+        if (typeof api.scrollTo === "function") api.scrollTo({ top: 0, behavior: "smooth" });
+        else api.scrollTop = 0;
+      } catch (_e) {
+        try { c.scrollTop = 0; } catch (_e2) { /* nothing scrollable */ }
+      }
     }
   }
 
@@ -1850,6 +2281,8 @@ class BoardView extends ItemView {
     }
     // 0.2.1: remember the destination so 返回前一位置 can come back here.
     this.pushNav({ link: pv.file.path, line: task.line, label: task.text || "第 " + (task.line + 1) + " 行" });
+    // 0.2.6: ⇄ swaps with this note, not an arbitrary neighbouring pane.
+    this.plugin.lastNotePath = pv.file.path;
     const leaf = this.app.workspace.getLeaf(true);
     try {
       // eState.line is 0-based in Obsidian's editor state.
@@ -1889,6 +2322,35 @@ class BoardView extends ItemView {
     };
   }
 
+  /** 0.2.4: open the gogoga note detail window for a task. */
+  private openTaskNote(pv: PreviewData, task: PreviewTask): void {
+    if (!pv.file) {
+      new Notice("该任务没有关联笔记，无法编辑备注");
+      return;
+    }
+    new TaskNoteModal(
+      this.app,
+      task.text || "（空清单项）",
+      task.notes.slice(),
+      async (lines: string[]) => {
+        const raw = pv.text.split(/\r?\n/)[task.line] || "";
+        const applied = applyNoteLines(pv.text, task.line, task.noteLines, lines, noteFallbackPrefix(raw));
+        if (applied.text === pv.text) return;
+        try {
+          await this.app.vault.modify(pv.file, applied.text);
+        } catch (_e) {
+          new Notice("写回笔记失败：" + pv.file.basename);
+          return;
+        }
+        pv.text = applied.text;
+        task.noteLines = applied.lines;
+        task.notes = lines.slice();
+        clearDocCache(pv.file.path);
+        await this.plugin.refreshViews();
+      }
+    ).open();
+  }
+
   /**
    * Insert a new checkbox line into the SOURCE note from a task's context menu.
    * Same-level inserts go after the whole subtree so the original children
@@ -1910,8 +2372,13 @@ class BoardView extends ItemView {
 
     let at = task.line + 1;
     let newIndent = indent;
+    // 0.3.0 (gogoga compat): note lines are indented blockquotes (`\t> `).
+    const isNoteLine = (s: string | undefined): boolean => !!s && /^\s*>/.test(s);
     if (asChild) {
       newIndent = indent + unit;
+      // A child item wedged between the task and its own note block breaks
+      // the note association AND gogoga rendering — skip past the notes.
+      while (at < lines.length && isNoteLine(lines[at])) at += 1;
     } else {
       while (at < lines.length) {
         const next = lines[at];
@@ -1922,7 +2389,15 @@ class BoardView extends ItemView {
       }
     }
     const full = lines.slice();
-    full.splice(at, 0, newIndent + "- [ ] ");
+    // 0.3.0: when the insertion point directly follows a note block, the new
+    // list item must be separated from it by a blank line (gogoga rule);
+    // reuse an existing blank line instead of stacking two.
+    if (at > 0 && isNoteLine(full[at - 1])) {
+      if (full[at] !== undefined && full[at].trim() === "") full.splice(at + 1, 0, newIndent + "- [ ] ");
+      else full.splice(at, 0, "", newIndent + "- [ ] ");
+    } else {
+      full.splice(at, 0, newIndent + "- [ ] ");
+    }
     try {
       await this.app.vault.modify(pv.file, full.join(nl));
     } catch (_e) {
@@ -2119,12 +2594,22 @@ class BoardView extends ItemView {
     for (const o of owned) {
       const { task: t, no, ownerId: oid, ownerPv: opv, ownerName: oname } = o;
       // 0.2.2: completed tasks are not drawn when hideCompleted is on.
-      if (hideDone && t.done) continue;
+      // 0.2.6: the target of a search/jump stays visible for that one render.
+      // 0.2.7: the same match re-applies the flash class at RENDER time while
+      // the reveal window is open, so a debounced repaint after the jump
+      // cannot wipe the landing highlight.
+      const revealed = !!(this.revealLine && this.revealLine.id === oid && this.revealLine.line === t.line);
+      if (hideDone && t.done && !revealed) continue;
       const autoEdit = !!(pe && pe.id === oid && t.line === pe.line);
       if (autoEdit) this.pendingEdit = null;
       const line = list.createDiv({ cls: "tlb-task-row" });
       line.dataset.line = String(t.line);
       line.dataset.project = oid;
+      line.dataset.taskText = String(t.text || "");
+      if (revealed) {
+        line.addClass("tlb-task-flash");
+        this.flashOff(line);
+      }
       const ref = oid + ":" + t.line;
 
       // Six-dot drag handle, placed BEFORE the number. Drag reorders only the
@@ -2212,6 +2697,10 @@ class BoardView extends ItemView {
         e.stopPropagation();
         const menu = new Menu(this.app);
         menu.addItem((item) =>
+          item.setTitle("浏览备注").setIcon("menu")
+            .onClick(() => this.openTaskNote(opv, t))
+        );
+        menu.addItem((item) =>
           item.setTitle("插入任务（同级）").setIcon("plus")
             .onClick(() => void this.insertTask(opv, t, false, oid))
         );
@@ -2235,6 +2724,17 @@ class BoardView extends ItemView {
         // 0.2.1: attach a link row under this task / copy its wikilink / go back.
         this.addRefMenuItems(menu, oid + ":" + t.line, this.taskLink(opv, t), "任务");
         menu.showAtMouseEvent(e);
+      };
+
+      // 0.2.4: three-bar note button + browse-notes context menu item.
+      const noteBtn = line.createEl("button", {
+        cls: "tlb-task-op tlb-task-note",
+        text: "☰",
+        title: "浏览/编辑任务备注（gogoga 格式）",
+      });
+      noteBtn.onclick = (e: MouseEvent) => {
+        e.stopPropagation();
+        this.openTaskNote(opv, t);
       };
 
       // Explicit jump button next to each task.
@@ -2651,8 +3151,6 @@ class TaskListSettingTab extends PluginSettingTab {
         t.setValue(getExpandHeadings(this.plugin.settings));
         t.onChange(async (v) => {
           const s = this.plugin.settings;
-          // 0.1.0: snapshot once before expanding; restore it when switching off.
-          if (v && !s.expandHeadings) snapshotBeforeHeadings(s);
           s.expandHeadings = v;
           if (v) {
             // 0.2.1: re-enable uses the MERGE-style rederivation so manually
@@ -2664,8 +3162,17 @@ class TaskListSettingTab extends PluginSettingTab {
               }
             };
             await walk(s.projects);
-          } else if (!restoreBeforeHeadings(s)) {
+          } else {
+            // 0.2.8: OFF no longer restores the headingBefore snapshot — the
+            // stale snapshot (persisted in data.json from the first enable)
+            // wiped every project added AFTER enabling, plus renames,
+            // reorders and manual children made since. Undo the derivation
+            // instead: drop derived auto children, recreate whole-note auto
+            // children for top-level note links (0.1.5 migration), keep ALL
+            // manual rows including newly added projects.
             collapseAutoChildren(s);
+            migrateNoteChildren(s);
+            s.headingBefore = null;
           }
           await this.plugin.save();
           await this.plugin.refreshViews();
@@ -2883,6 +3390,29 @@ class TaskListSettingTab extends PluginSettingTab {
         });
         return t;
       });
+    new Setting(containerEl)
+      .setName("任务笔记与任务项关联")
+      .setDesc("开启后，在看板与源笔记左右分屏时，点击笔记里某个任务所在行，看板会自动展开并高亮对应任务。")
+      .addToggle((t) => {
+        t.setValue(getLinkNoteTask(this.plugin.settings));
+        t.onChange(async (v) => {
+          this.plugin.settings.linkNoteTask = v;
+          await this.plugin.save();
+        });
+        return t;
+      });
+    new Setting(containerEl)
+      .setName("显示左右对调按钮")
+      .setDesc("开启后，看板工具栏显示「⇄ 对调」按钮，可与旁边分屏的笔记左右交换位置（仅电脑端）。")
+      .addToggle((t) => {
+        t.setValue(getSwapButton(this.plugin.settings));
+        t.onChange(async (v) => {
+          this.plugin.settings.swapButton = v;
+          await this.plugin.save();
+          await this.plugin.refreshViews();
+        });
+        return t;
+      });
 
     const dump = (title: string, list: ProjectItem[], restore: (id: string) => boolean): void => {
       containerEl.createEl("h4", { text: title + "（" + list.length + "）" });
@@ -2933,10 +3463,10 @@ export default class TaskListPlugin extends Plugin {
   private timer: number | null = null;
   /** 0.1.5: periodic backup timer; cleared on unload / settings change. */
   private syncTimer: number | null = null;
-  /** 0.1.6: always-visible bottom-right collapse / expand button. */
-  private collapseFab: HTMLElement | null = null;
   /** 0.2.1: recent jump destinations for 右键 → 返回前一位置 (newest last). */
   navHistory: Array<{ link: string; line?: number; label: string }> = [];
+  /** 0.2.6: most recently jumped/clicked note — the ⇄ swap target. */
+  lastNotePath: string | null = null;
 
   async onload(): Promise<void> {
     try {
@@ -2978,7 +3508,7 @@ export default class TaskListPlugin extends Plugin {
     });
 
     this.addSettingTab(new TaskListSettingTab(this.app, this));
-    this.addCollapseFab();
+    // 0.2.4: no workspace-level FAB; each board view owns its own (see render).
 
     // 0.1.5: one-time migration of top-level note links into sibling auto
     // children (idempotent), then persist so the change survives a restart.
@@ -3031,6 +3561,73 @@ export default class TaskListPlugin extends Plugin {
         void this.save().then(() => this.refreshViews());
       })
     );
+
+    // 0.2.5: note -> task association. Covers BOTH live preview and reading
+    // mode; line numbers come from clicked text, not just cursor timing.
+    this.registerDomEvent(docBody(), "click", (ev: MouseEvent) => {
+      if (!getLinkNoteTask(this.settings)) return;
+      void this.revealFromNoteClick(ev.target as HTMLElement | null);
+    });
+  }
+
+  /**
+   * 0.2.5: map a click inside a markdown pane to its source line and reveal
+   * the corresponding board task. Public so regression tests can drive it
+   * without a real CodeMirror instance.
+   */
+  async revealFromNoteClick(target: HTMLElement | null): Promise<boolean> {
+    if (!target || typeof target.closest !== "function") return false;
+    const inEditor = !!target.closest(".cm-editor, .markdown-source-view");
+    const inReading = !!target.closest(".markdown-reading-view, .markdown-preview-view");
+    if (!inEditor && !inReading) return false;
+    const ws = this.app.workspace as unknown as {
+      getLeavesOfType?: (t: string) => Array<{ containerEl?: HTMLElement; view?: { file?: TFile | null } }>;
+      getActiveFile?: () => TFile | null;
+      getActiveViewOfType?: (t: unknown) => { editor?: { getCursor?: (head?: string) => { line: number } } } | null;
+    };
+    // Prefer the file of the pane that was actually clicked (the active file
+    // can lag behind when the user clicks an inactive split).
+    const leafEl = target.closest(".workspace-leaf") as HTMLElement | null;
+    const leaves = typeof ws.getLeavesOfType === "function" ? (ws.getLeavesOfType("markdown") || []) : [];
+    const leaf = leaves.find((l) => l && l.containerEl === leafEl);
+    let file: TFile | null = (leaf && leaf.view && leaf.view.file) || null;
+    if (!file && typeof ws.getActiveFile === "function") file = ws.getActiveFile();
+    if (!file || file.extension !== "md") return false;
+
+    let near: number | null = null;
+    let clicked = "";
+    if (inEditor) {
+      const view = typeof ws.getActiveViewOfType === "function" && MarkdownView
+        ? ws.getActiveViewOfType(MarkdownView) : null;
+      const editor = view && view.editor;
+      if (editor && typeof editor.getCursor === "function") {
+        const cursor = editor.getCursor("head");
+        if (cursor && typeof cursor.line === "number") near = cursor.line;
+      }
+      const lineEl = target.closest(".cm-line") as HTMLElement | null;
+      clicked = lineEl ? lineEl.textContent || "" : "";
+    } else {
+      const node = target.closest("li, p, h1, h2, h3, h4, h5, h6, .cm-line") as HTMLElement | null;
+      clicked = node ? node.textContent || "" : target.textContent || "";
+    }
+    const path = file.path;
+    // 0.2.6: remember the pane's note so ⇄ swaps with THIS note.
+    this.lastNotePath = path;
+    const raw = await this.app.vault.cachedRead(file);
+    const at = matchNoteLineByText(String(raw).split(/\r?\n/), clicked, near);
+    let revealed = false;
+    if (at !== null) {
+      const results = await Promise.all(this.boardViews().map((v) => v.revealNoteLine(path, at)));
+      revealed = results.some(Boolean);
+    }
+    if (!revealed && clicked) {
+      // 0.2.6: reading-mode text can differ from the source line (wikilinks,
+      // bold, block ids). Fall back to matching the actual TASK text across
+      // all projects instead of giving up on the raw line number.
+      const results = await Promise.all(this.boardViews().map((v) => v.revealNoteText(clicked)));
+      revealed = results.some(Boolean);
+    }
+    return revealed;
   }
 
   /** 0.1.8: rebuild every whole-note link's auto heading children at load. */
@@ -3089,13 +3686,85 @@ export default class TaskListPlugin extends Plugin {
     }, mins * 60 * 1000);
   }
 
-  /** 0.1.6: floating button stays in the workspace regardless of active tab. */
-  private addCollapseFab(): void {
-    const btn = docBody().createEl("button", {
-      cls: "tlb-fab", text: "⇱", title: "一键折叠全部项目和任务；全部折叠时再点则全部展开",
-    });
-    this.registerDomEvent(btn, "click", () => void this.toggleAllPanels());
-    this.collapseFab = btn;
+  /** 0.2.4: text shown on each board view's own collapse FAB. */
+  collapseFabText = "⇱";
+
+  /**
+   * 0.2.5: swap the board tab group with the note tab group in the same
+   * WorkspaceSplit. Obsidian stores pane order in `split.children` (an array
+   * of WorkspaceTabs), so DOM-only reordering is reverted on the next layout
+   * update. Swap the internal children first — the same technique used by
+   * community tab-swap plugins — then mirror it in the DOM for an instant
+   * visual flip. `revealLeaf` keeps the board active after the swap.
+   */
+  async swapWithNote(): Promise<boolean> {
+    const views = this.boardViews();
+    if (!views.length) { new Notice("请先打开任务看板"); return false; }
+    type LooseLeaf = { containerEl?: HTMLElement; parent?: any };
+    const boardLeaf = views[0].leaf as unknown as LooseLeaf | null;
+    const boardEl = boardLeaf && boardLeaf.containerEl;
+    if (!boardEl || !boardEl.parentElement) { new Notice("未找到看板所在面板"); return false; }
+    const ws = this.app.workspace as unknown as {
+      getLeavesOfType?: (t: string) => LooseLeaf[];
+      revealLeaf?: (l: unknown) => void;
+    };
+    const markdownLeaves = typeof ws.getLeavesOfType === "function"
+      ? (ws.getLeavesOfType("markdown") || []) : [];
+    const boardTabs = boardLeaf ? boardLeaf.parent : null;
+    const boardSplit = boardTabs && boardTabs.parent;
+    // 0.2.6: target the most recently jumped/clicked note first; only fall
+    // back to an arbitrary sibling when there is no recorded destination.
+    const wanted = this.lastNotePath;
+    const viewPath = (l: LooseLeaf): string => {
+      const f = l && (l as any).view && (l as any).view.file;
+      return f && typeof f.path === "string" ? f.path : "";
+    };
+    const candidates = markdownLeaves.filter((l) => l && l !== boardLeaf && l.containerEl);
+    const noteLeaf = (wanted
+      ? candidates.find((l) => viewPath(l) === wanted)
+      : null)
+      || candidates.find((l) => !boardSplit || !l.parent || l.parent.parent === boardSplit)
+      || candidates[0]
+      || null;
+    const noteEl = (noteLeaf && noteLeaf.containerEl)
+      || (Array.from(boardEl.parentElement.children).find(
+        (el) => el !== boardEl && el.classList && el.classList.contains("workspace-leaf")
+      ) as HTMLElement | undefined) || null;
+    if (!noteEl) { new Notice("旁边没有可交换的笔记标签页"); return false; }
+
+    const noteTabs = noteLeaf ? noteLeaf.parent : null;
+    if (boardTabs && noteTabs && Array.isArray(boardTabs.children) && Array.isArray(noteTabs.children)) {
+      if (boardTabs === noteTabs) {
+        // Same tab group: swap the two leaves (tab order) instead.
+        const ci = boardTabs.children.indexOf(boardLeaf);
+        const cj = boardTabs.children.indexOf(noteLeaf);
+        if (ci >= 0 && cj >= 0) {
+          [boardTabs.children[ci], boardTabs.children[cj]] = [boardTabs.children[cj], boardTabs.children[ci]];
+        }
+      } else {
+        const split = boardTabs.parent;
+        if (split && Array.isArray(split.children)) {
+          const i = split.children.indexOf(boardTabs);
+          const j = split.children.indexOf(noteTabs);
+          if (i >= 0 && j >= 0) {
+            [split.children[i], split.children[j]] = [split.children[j], split.children[i]];
+          }
+          if (typeof split.recomputeChildrenDimensions === "function") split.recomputeChildrenDimensions();
+        }
+      }
+      if (typeof boardTabs.recomputeChildrenDimensions === "function") boardTabs.recomputeChildrenDimensions();
+      if (noteTabs !== boardTabs && typeof noteTabs.recomputeChildrenDimensions === "function") {
+        noteTabs.recomputeChildrenDimensions();
+      }
+    }
+    if (noteEl.parentElement === boardEl.parentElement) {
+      const parent = boardEl.parentElement as HTMLElement;
+      parent.insertBefore(noteEl, boardEl);
+      parent.insertBefore(boardEl, noteEl.nextSibling);
+    }
+    if (typeof ws.revealLeaf === "function" && boardLeaf) ws.revealLeaf(boardLeaf);
+    new Notice("已对调看板与" + (wanted ? "最近定位的笔记" : "笔记") + "位置");
+    return true;
   }
 
   /** 0.2.1: public — the refresh button collapses every board view. */
@@ -3113,11 +3782,11 @@ export default class TaskListPlugin extends Plugin {
     walk(this.settings.projects);
     if (anyOpen) {
       for (const v of views) v.collapseAll();
-      if (this.collapseFab) this.collapseFab.textContent = "⇲";
+      this.collapseFabText = "⇲";
       new Notice("已折叠全部项目和任务");
     } else {
       for (const v of views) v.expandAll();
-      if (this.collapseFab) this.collapseFab.textContent = "⇱";
+      this.collapseFabText = "⇱";
       new Notice("已展开全部项目");
     }
     await this.save();
@@ -3129,10 +3798,6 @@ export default class TaskListPlugin extends Plugin {
     if (this.syncTimer !== null) {
       window.clearInterval(this.syncTimer);
       this.syncTimer = null;
-    }
-    if (this.collapseFab) {
-      this.collapseFab.remove();
-      this.collapseFab = null;
     }
   }
 
