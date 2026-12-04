@@ -124,8 +124,6 @@ export interface BoardSettings {
   fontSize?: number;
   /** 0.2.4: clicking a source-note task line reveals the matching board task. */
   linkNoteTask?: boolean;
-  /** 0.2.4: show a desktop-only swap button to flip board/note split panes. */
-  swapButton?: boolean;
 }
 
 /** A deleted project kept in the trash with the time of deletion. */
@@ -179,16 +177,11 @@ export function makeSettings(): BoardSettings {
     barColorTodo: DEFAULT_BAR_TODO,
     fontSize: DEFAULT_FONT_SIZE,
     linkNoteTask: false,
-    swapButton: true,
   };
 }
 
 export function getLinkNoteTask(s: BoardSettings): boolean {
   return s.linkNoteTask === true;
-}
-
-export function getSwapButton(s: BoardSettings): boolean {
-  return s.swapButton !== false; // default ON
 }
 
 /** Parse #rgb / #rrggbb / rgb(r,g,b) into clamped 0-255 channels. */
@@ -649,8 +642,6 @@ export function normalizeSettings(raw: unknown): BoardSettings {
   }
   const linkNote = (raw as { linkNoteTask?: unknown }).linkNoteTask;
   out.linkNoteTask = linkNote === true;
-  const swapBtn = (raw as { swapButton?: unknown }).swapButton;
-  out.swapButton = swapBtn !== false;
   const rawOrders = (raw as { taskOrder?: unknown }).taskOrder;
   if (rawOrders && typeof rawOrders === "object") {
     for (const [key, value] of Object.entries(rawOrders as Record<string, unknown>)) {
