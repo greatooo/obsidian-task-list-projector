@@ -777,15 +777,11 @@ function makeSettings() {
     barColorDone: DEFAULT_BAR_DONE,
     barColorTodo: DEFAULT_BAR_TODO,
     fontSize: DEFAULT_FONT_SIZE,
-    linkNoteTask: false,
-    swapButton: true
+    linkNoteTask: false
   };
 }
 function getLinkNoteTask(s) {
   return s.linkNoteTask === true;
-}
-function getSwapButton(s) {
-  return s.swapButton !== false;
 }
 function parseBarRgb(raw) {
   const s = String(raw == null ? "" : raw).trim().toLowerCase();
@@ -1182,8 +1178,6 @@ function normalizeSettings(raw) {
   }
   const linkNote = raw.linkNoteTask;
   out.linkNoteTask = linkNote === true;
-  const swapBtn = raw.swapButton;
-  out.swapButton = swapBtn !== false;
   const rawOrders = raw.taskOrder;
   if (rawOrders && typeof rawOrders === "object") {
     for (const [key, value] of Object.entries(rawOrders)) {
@@ -1634,6 +1628,15 @@ async function docFor(app, file) {
   docCache.set(file.path, doc);
   return doc;
 }
+var MANUAL_EMPTY = /* @__PURE__ */ new Map();
+function rememberManualEmpty(path, line2) {
+  let set = MANUAL_EMPTY.get(path);
+  if (!set) {
+    set = /* @__PURE__ */ new Set();
+    MANUAL_EMPTY.set(path, set);
+  }
+  set.add(line2);
+}
 async function loadPreview(app, link, source, mode = "include") {
   const empty = { link, file: null, text: "", tasks: [] };
   if (!link || !link.trim())
@@ -1651,6 +1654,17 @@ async function loadPreview(app, link, source, mode = "include") {
       return { ...empty, file, text: doc.text };
     const items = r.range.kind === "block" ? tasksInBlock(doc.outline.root, r.range.start, r.range.end) : tasksInRange(doc.outline.root, r.range.start, r.range.end);
     const lines = doc.text.split(/\r?\n/);
+    const manual = MANUAL_EMPTY.get(file.path);
+    if (manual) {
+      const bareTask = /^\s*[-*+]\s+\[[ xX\/\-?>!]\]\s*$/;
+      for (const ln of Array.from(manual)) {
+        if (ln < 0 || ln >= lines.length || !bareTask.test(lines[ln]))
+          manual.delete(ln);
+      }
+      if (!manual.size)
+        MANUAL_EMPTY.delete(file.path);
+    }
+    const isManualEmpty = (ln) => !!(manual && manual.has(ln));
     const conv = (list, parent) => {
       const out = [];
       for (const t of list) {
@@ -1666,7 +1680,7 @@ async function loadPreview(app, link, source, mode = "include") {
           parent
         };
         node.children = conv(t.children, node);
-        if (mode === "exclude" && !t.text.trim()) {
+        if (mode === "exclude" && !t.text.trim() && !isManualEmpty(t.line)) {
           for (const child of node.children)
             out.push(child);
           continue;
@@ -2363,7 +2377,6 @@ var BoardView = class extends import_obsidian.ItemView {
       link: file.path,
       label: sub.heading ? sub.heading : sub.block ? "^" + sub.block : file.basename
     });
-    this.plugin.lastNotePath = file.path;
     const leaf = this.app.workspace.getLeaf(true);
     try {
       const state = {};
@@ -2417,11 +2430,18 @@ var BoardView = class extends import_obsidian.ItemView {
     const fold = bar.createEl("button", { cls: "tlb-btn tlb-fold-btn", text: "⇱ 折叠全部" });
     fold.title = "一键折叠全部项目和任务（可绑定快捷键：折叠/展开全部项目和任务）";
     fold.onclick = () => void this.plugin.toggleAllPanels();
-    if (getSwapButton(this.plugin.settings)) {
-      const swap = bar.createEl("button", { cls: "tlb-btn tlb-swap-btn", text: "⇄ 对调" });
-      swap.title = "与旁边分屏的笔记左右对调位置（仅电脑端）";
-      swap.onclick = () => void this.plugin.swapWithNote();
-    }
+    const linkBtn = bar.createEl("button", { cls: "tlb-btn tlb-link-btn", text: "关联" });
+    const paintLinkBtn = () => {
+      const on = getLinkNoteTask(this.plugin.settings);
+      linkBtn.classList.toggle("tlb-link-on", on);
+      linkBtn.classList.toggle("tlb-link-off", !on);
+      linkBtn.title = on ? "任务笔记与任务项关联：已开启——分屏时点击笔记里的任务行，看板自动定位高亮。点击关闭" : "任务笔记与任务项关联：已关闭。点击开启";
+    };
+    paintLinkBtn();
+    linkBtn.onclick = () => {
+      this.plugin.settings.linkNoteTask = !getLinkNoteTask(this.plugin.settings);
+      void this.plugin.save().then(paintLinkBtn);
+    };
     const search = bar.createEl("input", { cls: "tlb-search", type: "search" });
     search.placeholder = "搜索项目 / 任务 / 备注关键词";
     search.title = "搜索整个项目清单：项目名、关联笔记、任务文本与备注行；点结果定位跳转";
@@ -3471,7 +3491,6 @@ var BoardView = class extends import_obsidian.ItemView {
       return;
     }
     this.pushNav({ link: pv.file.path, line: task.line, label: task.text || "第 " + (task.line + 1) + " 行" });
-    this.plugin.lastNotePath = pv.file.path;
     const leaf = this.app.workspace.getLeaf(true);
     try {
       await leaf.openFile(pv.file, { eState: { line: task.line } });
@@ -3565,14 +3584,18 @@ var BoardView = class extends import_obsidian.ItemView {
       }
     }
     const full = lines.slice();
+    let insertAt = at;
     if (at > 0 && isNoteLine(full[at - 1])) {
-      if (full[at] !== void 0 && full[at].trim() === "")
-        full.splice(at + 1, 0, newIndent + "- [ ] ");
-      else
-        full.splice(at, 0, "", newIndent + "- [ ] ");
-    } else {
-      full.splice(at, 0, newIndent + "- [ ] ");
+      if (full[at] !== void 0 && full[at].trim() === "") {
+        insertAt = at + 1;
+      } else {
+        full.splice(at, 0, "");
+        insertAt = at + 1;
+      }
     }
+    full.splice(insertAt, 0, newIndent + "- [ ] ");
+    if (pv.file)
+      rememberManualEmpty(pv.file.path, insertAt);
     try {
       await this.app.vault.modify(pv.file, full.join(nl));
     } catch (_e) {
@@ -3581,7 +3604,7 @@ var BoardView = class extends import_obsidian.ItemView {
     }
     pv.text = full.join(nl);
     clearDocCache(pv.file.path);
-    this.pendingEdit = { id, line: at };
+    this.pendingEdit = { id, line: insertAt };
     this.previews.clear();
     await this.plugin.refreshViews();
   }
@@ -4388,18 +4411,10 @@ var TaskListSettingTab = class extends import_obsidian.PluginSettingTab {
       });
       return t;
     });
-    new import_obsidian.Setting(containerEl).setName("任务笔记与任务项关联").setDesc("开启后，在看板与源笔记左右分屏时，点击笔记里某个任务所在行，看板会自动展开并高亮对应任务。").addToggle((t) => {
+    new import_obsidian.Setting(containerEl).setName("任务笔记与任务项关联").setDesc("开启后，在看板与源笔记左右分屏时，点击笔记里某个任务所在行，看板会自动展开并高亮对应任务。看板工具栏的「关联」按钮是同一开关的快捷切换（0.3.4 起）。").addToggle((t) => {
       t.setValue(getLinkNoteTask(this.plugin.settings));
       t.onChange(async (v) => {
         this.plugin.settings.linkNoteTask = v;
-        await this.plugin.save();
-      });
-      return t;
-    });
-    new import_obsidian.Setting(containerEl).setName("显示左右对调按钮").setDesc("开启后，看板工具栏显示「⇄ 对调」按钮，可与旁边分屏的笔记左右交换位置（仅电脑端）。").addToggle((t) => {
-      t.setValue(getSwapButton(this.plugin.settings));
-      t.onChange(async (v) => {
-        this.plugin.settings.swapButton = v;
         await this.plugin.save();
         await this.plugin.refreshViews();
       });
@@ -4453,7 +4468,6 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
     this.timer = null;
     this.syncTimer = null;
     this.navHistory = [];
-    this.lastNotePath = null;
     this.collapseFabText = "⇱";
     this.mirrorWriting = false;
   }
@@ -4564,7 +4578,6 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
       clicked = node ? node.textContent || "" : target.textContent || "";
     }
     const path = file.path;
-    this.lastNotePath = path;
     const raw = await this.app.vault.cachedRead(file);
     const at = matchNoteLineByText(String(raw).split(/\r?\n/), clicked, near);
     let revealed = false;
@@ -4629,70 +4642,6 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
     this.syncTimer = window.setInterval(() => {
       void this.writeMirror(false);
     }, mins * 60 * 1e3);
-  }
-  async swapWithNote() {
-    const views = this.boardViews();
-    if (!views.length) {
-      new import_obsidian.Notice("请先打开任务看板");
-      return false;
-    }
-    const boardLeaf = views[0].leaf;
-    const boardEl = boardLeaf && boardLeaf.containerEl;
-    if (!boardEl || !boardEl.parentElement) {
-      new import_obsidian.Notice("未找到看板所在面板");
-      return false;
-    }
-    const ws = this.app.workspace;
-    const markdownLeaves = typeof ws.getLeavesOfType === "function" ? ws.getLeavesOfType("markdown") || [] : [];
-    const boardTabs = boardLeaf ? boardLeaf.parent : null;
-    const boardSplit = boardTabs && boardTabs.parent;
-    const wanted = this.lastNotePath;
-    const viewPath = (l) => {
-      const f = l && l.view && l.view.file;
-      return f && typeof f.path === "string" ? f.path : "";
-    };
-    const candidates = markdownLeaves.filter((l) => l && l !== boardLeaf && l.containerEl);
-    const noteLeaf = (wanted ? candidates.find((l) => viewPath(l) === wanted) : null) || candidates.find((l) => !boardSplit || !l.parent || l.parent.parent === boardSplit) || candidates[0] || null;
-    const noteEl = noteLeaf && noteLeaf.containerEl || Array.from(boardEl.parentElement.children).find((el) => el !== boardEl && el.classList && el.classList.contains("workspace-leaf")) || null;
-    if (!noteEl) {
-      new import_obsidian.Notice("旁边没有可交换的笔记标签页");
-      return false;
-    }
-    const noteTabs = noteLeaf ? noteLeaf.parent : null;
-    if (boardTabs && noteTabs && Array.isArray(boardTabs.children) && Array.isArray(noteTabs.children)) {
-      if (boardTabs === noteTabs) {
-        const ci = boardTabs.children.indexOf(boardLeaf);
-        const cj = boardTabs.children.indexOf(noteLeaf);
-        if (ci >= 0 && cj >= 0) {
-          [boardTabs.children[ci], boardTabs.children[cj]] = [boardTabs.children[cj], boardTabs.children[ci]];
-        }
-      } else {
-        const split = boardTabs.parent;
-        if (split && Array.isArray(split.children)) {
-          const i = split.children.indexOf(boardTabs);
-          const j = split.children.indexOf(noteTabs);
-          if (i >= 0 && j >= 0) {
-            [split.children[i], split.children[j]] = [split.children[j], split.children[i]];
-          }
-          if (typeof split.recomputeChildrenDimensions === "function")
-            split.recomputeChildrenDimensions();
-        }
-      }
-      if (typeof boardTabs.recomputeChildrenDimensions === "function")
-        boardTabs.recomputeChildrenDimensions();
-      if (noteTabs !== boardTabs && typeof noteTabs.recomputeChildrenDimensions === "function") {
-        noteTabs.recomputeChildrenDimensions();
-      }
-    }
-    if (noteEl.parentElement === boardEl.parentElement) {
-      const parent = boardEl.parentElement;
-      parent.insertBefore(noteEl, boardEl);
-      parent.insertBefore(boardEl, noteEl.nextSibling);
-    }
-    if (typeof ws.revealLeaf === "function" && boardLeaf)
-      ws.revealLeaf(boardLeaf);
-    new import_obsidian.Notice("已对调看板与" + (wanted ? "最近定位的笔记" : "笔记") + "位置");
-    return true;
   }
   boardViews() {
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE) || [];
