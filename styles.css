@@ -521,9 +521,18 @@ tr.tlb-pinned-row td { background: var(--background-modifier-hover); }
 }
 .tlb-task-op.tlb-task-note { font-size: calc(var(--tlb-font-size, 14px) + 2px); }
 
-/* 0.2.4: swap button is desktop-only. */
-@media (max-width: 700px) {
-  .tlb-swap-btn { display: none !important; }
+/* ---------- 0.3.4: 关联 toggle (replaces the removed ⇄ swap button) ---------- */
+/* ON  = plain "关联"; OFF = struck-through, dimmed "关联" (reads as 不关联). */
+.tlb-link-btn.tlb-link-off {
+  text-decoration: line-through;
+  text-decoration-thickness: 2px;
+  text-decoration-color: currentColor;
+  color: var(--text-faint);
+  opacity: 0.7;
+}
+.tlb-link-btn.tlb-link-on {
+  text-decoration: none;
+  color: var(--text-normal);
 }
 
 /* ---------- 0.1.7: top-anchored paged search + aggregate source tag ---------- */
