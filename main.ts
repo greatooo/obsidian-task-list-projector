@@ -250,6 +250,25 @@ function rememberManualEmpty(path: string, line: number): void {
   set.add(line);
 }
 
+/**
+ * 0.3.6: does this item have children beyond the auto whole-note twins that
+ * migrateNoteChildren (0.1.5) attaches to every top-level linked project?
+ * Twins duplicate the parent's own note, so a twin-only item behaves like a
+ * leaf (pane opens via the task-pane toggle). Derived heading children, manual
+ * children and any other note's children count as REAL children — such a
+ * parent shows the merged pane (汇总A) whenever its tree is expanded (setting
+ * off). Same rule as the stats-click "meaningful" check below.
+ */
+function hasRealChildren(item: ProjectItem): boolean {
+  const ownTargets = noteTargetsOf(item.link);
+  return (item.children || []).some((c) => {
+    if (!c.auto) return true;
+    const sub = parseLink(c.link);
+    if (!(sub && sub.path && !sub.heading && !sub.block)) return true;
+    return !ownTargets.has(noteTargetOf(c.link));
+  });
+}
+
 async function loadPreview(
   app: App,
   link: string,
@@ -1332,14 +1351,8 @@ class BoardView extends ItemView {
         // link (0.1.5 migration artifacts) still counts as a leaf row.
         const expandFromStats = (e: MouseEvent): void => {
           e.stopPropagation();
-          const ownTargets = noteTargetsOf(item.link);
-          const meaningful = item.children.some((c) => {
-            if (!c.auto) return true;
-            const sub = parseLink(c.link);
-            if (!(sub && sub.path && !sub.heading && !sub.block)) return true;
-            return !ownTargets.has(noteTargetOf(c.link));
-          });
-          if (meaningful) {
+          // 0.3.6: meaningful children = hasRealChildren (shared helper).
+          if (hasRealChildren(item)) {
             if (item.collapsed) {
               this.collapsePreviousExpand(item.id);
               toggleCollapsed(this.plugin.settings, item.id);
@@ -1353,7 +1366,9 @@ class BoardView extends ItemView {
           }
         };
         const statsTitle = item.children.length
-          ? (item.collapsed ? "点击展开下一级子项目" : "点击折叠收起子项目")
+          ? (item.collapsed
+              ? (getNoAggregateChildren(this.plugin.settings) ? "点击展开下一级子项目" : "点击展开子项目与父级汇总清单")
+              : (getNoAggregateChildren(this.plugin.settings) ? "点击折叠收起子项目" : "点击折叠收起子项目与汇总清单"))
           : "点击展开任务";
         if (!groupOnly) {
           countTd.title = statsTitle;
@@ -1401,23 +1416,23 @@ class BoardView extends ItemView {
         // 0.2.1: virtual 关联 rows anchored to this project (child-like rows).
         if (!item.collapsed) this.drawRefRows(tbody, item.id, depth + 1);
 
-        if (isOpen) {
-          // 0.1.8: with「父级不汇总全部子任务」on, a parent WITH children draws
-          // no merged pane at all — only its sub-project rows below (each one
-          // expands into its own task list). A childless parent keeps its pane.
-          // 0.2.7: EXCEPT for the one render that reveals a search/jump target
-          // inside this very pane — without it the jump target row cannot
-          // exist and every search jump to a parent-owned task fails.
+        if (hasRealChildren(item)) {
+          // 0.3.6: with「父级不汇总全部子任务」OFF (default), EXPANDING the
+          // parent's tree itself reveals the merged pane (汇总A). Since 0.2.1
+          // the stats click toggles the tree only, which left the merged pane
+          // with NO click path at all — turning the switch off then "did
+          // nothing". Setting ON keeps the old behaviour: paneless unless a
+          // search jump forces this very pane (0.2.7 reveal exception).
           const revealForced = !!(this.revealLine && this.revealLine.id === item.id);
-          const hideMerged = getNoAggregateChildren(this.plugin.settings) && item.children.length > 0 && !revealForced;
-          if (!hideMerged) {
-            if (item.children.length) {
-              const sources = await this.collectAggregateSources(item);
-              this.drawPreview(tbody, item.id, pv, sources);
-            } else {
-              this.drawPreview(tbody, item.id, pv);
-            }
+          const showMerged = getNoAggregateChildren(this.plugin.settings)
+            ? isOpen && revealForced
+            : !item.collapsed || isOpen || revealForced;
+          if (showMerged) {
+            const sources = await this.collectAggregateSources(item);
+            this.drawPreview(tbody, item.id, pv, sources);
           }
+        } else if (isOpen) {
+          this.drawPreview(tbody, item.id, pv);
         }
         if (!item.collapsed && item.children.length) await draw(item.children, depth + 1, num);
       }
@@ -2453,23 +2468,21 @@ class BoardView extends ItemView {
   }
 
   /**
-   * 0.1.7: every task source under a parent (itself + all descendants),
-   * de-duplicated by note path + line. Each task keeps its OWN owner id so
-   * checkbox edits and source-note jumps write back to the right project.
+   * 0.1.7: every task source under a parent (itself + all descendants).
+   * Each task keeps its OWN owner id so checkbox edits and source-note jumps
+   * write back to the right project. 0.3.6: the old file-level dedup is gone —
+   * it silently dropped a sibling heading child living in the SAME file (only
+   * the first source per file contributed). Row-level dedup by note path +
+   * line already happens in drawPreview, which is the correct granularity.
    */
   private async collectAggregateSources(
     root: ProjectItem
   ): Promise<Array<{ ownerId: string; ownerName: string; pv: PreviewData }>> {
     const out: Array<{ ownerId: string; ownerName: string; pv: PreviewData }> = [];
-    const seenFile = new Set<string>();
     const walk = async (item: ProjectItem): Promise<void> => {
       const pv = await this.previewFor(item);
       if (pv.file && pv.tasks.length) {
-        const key = pv.file.path;
-        if (!seenFile.has(key)) {
-          seenFile.add(key);
-          out.push({ ownerId: item.id, ownerName: displayName(item) || pv.file.basename, pv });
-        }
+        out.push({ ownerId: item.id, ownerName: displayName(item) || pv.file.basename, pv });
       }
       for (const child of item.children || []) await walk(child);
     };
@@ -3677,6 +3690,47 @@ export default class TaskListPlugin extends Plugin {
   }
 
   /**
+   * 0.3.5: whole-note links that had NO checklist tasks when they were added
+   * stay childless (taskHeadingTree finds nothing to derive). Once the linked
+   * note has grown to MORE than 3 checklist tasks (>=4), derive the "nearest
+   * heading that directly holds tasks" children automatically on the modify
+   * debounce — no refresh click / restart needed. Uses the same merge-style
+   * rederive, so manual children and deletion memory are respected. Only
+   * items with NO auto children are examined here; trees that already exist
+   * keep updating via the refresh button / reload.
+   */
+  async autoRederiveGrownNotes(path: string): Promise<boolean> {
+    if (!getExpandHeadings(this.settings)) return false;
+    let changed = false;
+    const walk = async (list: ProjectItem[]): Promise<void> => {
+      for (const it of list) {
+        if (it.link && !(it.children || []).some((c) => c.auto)) {
+          const sub = parseLink(it.link);
+          if (sub && sub.path && !sub.heading && !sub.block) {
+            const file = fileFor(this.app, sub.path, "");
+            if (file && file.path === path) {
+              let text = "";
+              try { text = await this.app.vault.cachedRead(file); } catch (_e) { text = ""; }
+              if (text) {
+                const lineCount = text.split(/\r?\n/).length;
+                const { total } = countTasks(tasksInRange(parseOutline(text).root, 0, lineCount));
+                if (total > 3) {
+                  try {
+                    changed = (await rederiveHeadingChildren(this.app, it, this.settings)) || changed;
+                  } catch (_e) { /* keep going; the next modify retries */ }
+                }
+              }
+            }
+          }
+        }
+        await walk(it.children || []);
+      }
+    };
+    await walk(this.settings.projects);
+    return changed;
+  }
+
+  /**
    * 0.2.1: record a deleted derived child's chain under its derivation root
    * (nearest whole-note ancestor), so refresh / reload keeps it deleted.
    */
@@ -3812,7 +3866,13 @@ export default class TaskListPlugin extends Plugin {
     if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = window.setTimeout(() => {
       this.timer = null;
-      void this.refreshViews();
+      void (async () => {
+        // 0.3.5: a whole-note link that started without tasks auto-derives its
+        // heading children once the note has grown past 3 checklist tasks.
+        const grew = await this.autoRederiveGrownNotes(path);
+        if (grew) await this.save();
+        await this.refreshViews();
+      })();
     }, 300);
   }
 

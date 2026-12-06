@@ -1,7 +1,7 @@
 {
   "id": "tasklist-projector",
   "name": "Task List Projector",
-  "version": "0.3.4",
+  "version": "0.3.6",
   "minAppVersion": "1.8.7",
   "description": "Flat task projector: hierarchical task list with drag priority, rich-text preview and jump-to-task.",
   "author": "Guo.r",

@@ -358,6 +358,20 @@ function tasksInBlock(root, start, end) {
   const all = collectFrom(near.children);
   return all.filter((t) => t.line >= start && t.line < end);
 }
+function countTasks(items) {
+  let total = 0;
+  let done = 0;
+  const walk = (list) => {
+    for (const t of list) {
+      total += 1;
+      if (t.done)
+        done += 1;
+      walk(t.children);
+    }
+  };
+  walk(items);
+  return { total, done };
+}
 function parseLink(link) {
   const original = String(link != null ? link : "").trim();
   if (!original)
@@ -1637,6 +1651,17 @@ function rememberManualEmpty(path, line2) {
   }
   set.add(line2);
 }
+function hasRealChildren(item) {
+  const ownTargets = noteTargetsOf(item.link);
+  return (item.children || []).some((c) => {
+    if (!c.auto)
+      return true;
+    const sub = parseLink(c.link);
+    if (!(sub && sub.path && !sub.heading && !sub.block))
+      return true;
+    return !ownTargets.has(noteTargetOf(c.link));
+  });
+}
 async function loadPreview(app, link, source, mode = "include") {
   const empty = { link, file: null, text: "", tasks: [] };
   if (!link || !link.trim())
@@ -2586,16 +2611,7 @@ var BoardView = class extends import_obsidian.ItemView {
         });
         const expandFromStats = (e) => {
           e.stopPropagation();
-          const ownTargets = noteTargetsOf(item.link);
-          const meaningful = item.children.some((c) => {
-            if (!c.auto)
-              return true;
-            const sub = parseLink(c.link);
-            if (!(sub && sub.path && !sub.heading && !sub.block))
-              return true;
-            return !ownTargets.has(noteTargetOf(c.link));
-          });
-          if (meaningful) {
+          if (hasRealChildren(item)) {
             if (item.collapsed) {
               this.collapsePreviousExpand(item.id);
               toggleCollapsed(this.plugin.settings, item.id);
@@ -2608,7 +2624,7 @@ var BoardView = class extends import_obsidian.ItemView {
             this.toggleExpand(item.id);
           }
         };
-        const statsTitle = item.children.length ? item.collapsed ? "点击展开下一级子项目" : "点击折叠收起子项目" : "点击展开任务";
+        const statsTitle = item.children.length ? item.collapsed ? getNoAggregateChildren(this.plugin.settings) ? "点击展开下一级子项目" : "点击展开子项目与父级汇总清单" : getNoAggregateChildren(this.plugin.settings) ? "点击折叠收起子项目" : "点击折叠收起子项目与汇总清单" : "点击展开任务";
         if (!groupOnly) {
           countTd.title = statsTitle;
           countTd.onclick = expandFromStats;
@@ -2655,17 +2671,15 @@ var BoardView = class extends import_obsidian.ItemView {
         attachTouchDrag(rowGrip, row, "tr.tlb-row", "tlb-drop-target", () => item.id, (node) => node.dataset.id || "", dropProject);
         if (!item.collapsed)
           this.drawRefRows(tbody, item.id, depth + 1);
-        if (isOpen) {
+        if (hasRealChildren(item)) {
           const revealForced = !!(this.revealLine && this.revealLine.id === item.id);
-          const hideMerged = getNoAggregateChildren(this.plugin.settings) && item.children.length > 0 && !revealForced;
-          if (!hideMerged) {
-            if (item.children.length) {
-              const sources = await this.collectAggregateSources(item);
-              this.drawPreview(tbody, item.id, pv, sources);
-            } else {
-              this.drawPreview(tbody, item.id, pv);
-            }
+          const showMerged = getNoAggregateChildren(this.plugin.settings) ? isOpen && revealForced : !item.collapsed || isOpen || revealForced;
+          if (showMerged) {
+            const sources = await this.collectAggregateSources(item);
+            this.drawPreview(tbody, item.id, pv, sources);
           }
+        } else if (isOpen) {
+          this.drawPreview(tbody, item.id, pv);
         }
         if (!item.collapsed && item.children.length)
           await draw(item.children, depth + 1, num);
@@ -3610,15 +3624,10 @@ var BoardView = class extends import_obsidian.ItemView {
   }
   async collectAggregateSources(root) {
     const out = [];
-    const seenFile = /* @__PURE__ */ new Set();
     const walk = async (item) => {
       const pv = await this.previewFor(item);
       if (pv.file && pv.tasks.length) {
-        const key = pv.file.path;
-        if (!seenFile.has(key)) {
-          seenFile.add(key);
-          out.push({ ownerId: item.id, ownerName: displayName(item) || pv.file.basename, pv });
-        }
+        out.push({ ownerId: item.id, ownerName: displayName(item) || pv.file.basename, pv });
       }
       for (const child of item.children || [])
         await walk(child);
@@ -4609,6 +4618,42 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
     await walk(this.settings.projects);
     return changed;
   }
+  async autoRederiveGrownNotes(path) {
+    if (!getExpandHeadings(this.settings))
+      return false;
+    let changed = false;
+    const walk = async (list) => {
+      for (const it of list) {
+        if (it.link && !(it.children || []).some((c) => c.auto)) {
+          const sub = parseLink(it.link);
+          if (sub && sub.path && !sub.heading && !sub.block) {
+            const file = fileFor(this.app, sub.path, "");
+            if (file && file.path === path) {
+              let text = "";
+              try {
+                text = await this.app.vault.cachedRead(file);
+              } catch (_e) {
+                text = "";
+              }
+              if (text) {
+                const lineCount = text.split(/\r?\n/).length;
+                const { total } = countTasks(tasksInRange(parseOutline(text).root, 0, lineCount));
+                if (total > 3) {
+                  try {
+                    changed = await rederiveHeadingChildren(this.app, it, this.settings) || changed;
+                  } catch (_e) {
+                  }
+                }
+              }
+            }
+          }
+        }
+        await walk(it.children || []);
+      }
+    };
+    await walk(this.settings.projects);
+    return changed;
+  }
   rememberAutoDeletionFor(item) {
     if (!item.auto || !item.link)
       return;
@@ -4736,7 +4781,12 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
       window.clearTimeout(this.timer);
     this.timer = window.setTimeout(() => {
       this.timer = null;
-      void this.refreshViews();
+      void (async () => {
+        const grew = await this.autoRederiveGrownNotes(path);
+        if (grew)
+          await this.save();
+        await this.refreshViews();
+      })();
     }, 300);
   }
   async openBoard() {
