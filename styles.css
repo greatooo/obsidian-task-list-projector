@@ -576,3 +576,51 @@ tr.tlb-ref-row .tlb-name {
 .setting.tlb-setting-disabled .setting-item-description {
   color: var(--text-faint);
 }
+
+/* ---------- 0.3.7: note-hint collapsible header ---------- */
+.tlb-note-modal .tlb-hint-toggle { margin-bottom: 8px; }
+.tlb-note-modal .tlb-hint-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: calc(var(--tlb-font-size, 14px) - 1px);
+  user-select: none;
+}
+.tlb-note-modal .tlb-hint-head:hover { color: var(--text-normal); }
+.tlb-note-modal .tlb-hint-arrow { display: inline-block; width: 1em; text-align: center; }
+.tlb-note-modal .tlb-hint-body .tlb-hint { margin-top: 2px; }
+
+/* ---------- 0.3.8: Ctrl+hover quick note popover (desktop) ---------- */
+.tlb-note-popover {
+  /* 0.4.1: a window-level fixed layer. It used to be an absolutely positioned
+     child of the (scrollable) board pane and got drawn above the visible area
+     as soon as the board scrolled. Fixed + viewport coordinates is immune to
+     any ancestor's scroll offset or clipping. */
+  position: fixed;
+  /* Above Obsidian's popovers/menus (--layer-menu), below tooltips. */
+  z-index: calc(var(--layer-menu, 65) + 1);
+  width: min(420px, calc(100vw - 16px));
+  max-height: 280px;
+  overflow: auto;
+  background: var(--background-secondary, #202020);
+  border: 1px solid var(--background-modifier-border, #333);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  padding: 8px 10px;
+  font-size: calc(var(--tlb-font-size, 14px) - 1px);
+}
+.tlb-note-popover .tlb-note-pop-head {
+  font-weight: 600;
+  margin-bottom: 4px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--background-modifier-border, #333);
+}
+.tlb-note-popover .tlb-note-line { margin: 2px 0; color: var(--text-normal); }
+.tlb-note-popover .tlb-hint { margin-top: 6px; color: var(--text-faint); }
+
+/* ---------- 0.3.8: icon-only toolbar buttons ---------- */
+.tlb-toolbar .tlb-btn-icon { padding: 4px 6px; }
+.tlb-toolbar .tlb-btn-icon .svg-icon { width: 16px; height: 16px; display: block; }
+.tlb-link-btn.tlb-link-off .svg-icon { opacity: 0.45; }

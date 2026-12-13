@@ -124,6 +124,12 @@ export interface BoardSettings {
   fontSize?: number;
   /** 0.2.4: clicking a source-note task line reveals the matching board task. */
   linkNoteTask?: boolean;
+  /** 0.3.7: the user folded the note-hint once → collapsed by default afterwards. */
+  noteHintRead?: boolean;
+  /** 0.3.8: desktop Ctrl+hover on a task opens a quick note popover. */
+  noteHoverPreview?: boolean;
+  /** 0.3.8: toolbar buttons render icons only (no text labels). */
+  toolbarIconOnly?: boolean;
 }
 
 /** A deleted project kept in the trash with the time of deletion. */
@@ -177,11 +183,29 @@ export function makeSettings(): BoardSettings {
     barColorTodo: DEFAULT_BAR_TODO,
     fontSize: DEFAULT_FONT_SIZE,
     linkNoteTask: false,
+    noteHintRead: false,
+    noteHoverPreview: false,
+    toolbarIconOnly: false,
   };
 }
 
 export function getLinkNoteTask(s: BoardSettings): boolean {
   return s.linkNoteTask === true;
+}
+
+/** 0.3.8: desktop Ctrl+hover note quick preview (mobile keeps ☰ button). */
+export function getNoteHoverPreview(s: BoardSettings): boolean {
+  return s.noteHoverPreview === true;
+}
+
+/** 0.3.8: toolbar shows icons only, saving space on narrow screens. */
+export function getToolbarIconOnly(s: BoardSettings): boolean {
+  return s.toolbarIconOnly === true;
+}
+
+/** 0.3.7: note-hint collapsed by default once the user folded it once. */
+export function getNoteHintRead(s: BoardSettings): boolean {
+  return s.noteHintRead === true;
 }
 
 /** Parse #rgb / #rrggbb / rgb(r,g,b) into clamped 0-255 channels. */
@@ -642,6 +666,9 @@ export function normalizeSettings(raw: unknown): BoardSettings {
   }
   const linkNote = (raw as { linkNoteTask?: unknown }).linkNoteTask;
   out.linkNoteTask = linkNote === true;
+  out.noteHintRead = (raw as { noteHintRead?: unknown }).noteHintRead === true;
+  out.noteHoverPreview = (raw as { noteHoverPreview?: unknown }).noteHoverPreview === true;
+  out.toolbarIconOnly = (raw as { toolbarIconOnly?: unknown }).toolbarIconOnly === true;
   const rawOrders = (raw as { taskOrder?: unknown }).taskOrder;
   if (rawOrders && typeof rawOrders === "object") {
     for (const [key, value] of Object.entries(rawOrders as Record<string, unknown>)) {

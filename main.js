@@ -20,7 +20,9 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 var main_exports = {};
 __export(main_exports, {
   clearDocCache: () => clearDocCache,
-  default: () => TaskListPlugin
+  default: () => TaskListPlugin,
+  matchSearchQuery: () => matchSearchQuery,
+  parseSearchQuery: () => parseSearchQuery
 });
 module.exports = __toCommonJS(main_exports);
 var import_obsidian = require("obsidian");
@@ -616,6 +618,33 @@ function applyNoteLines(text, taskLine, noteLines, newNotes, fallbackPrefix) {
   const lines = text.split(/\r?\n/);
   const sorted = (Array.isArray(noteLines) ? noteLines : []).filter((n) => Number.isInteger(n) && n >= 0 && n < lines.length).sort((a, b) => a - b);
   const fresh = (Array.isArray(newNotes) ? newNotes : []).map((s) => String(s != null ? s : ""));
+  if (fresh.length === 0) {
+    const remove = new Set(sorted);
+    const region = [];
+    let hasNote = sorted.length > 0;
+    for (let i = Math.min(taskLine + 1, lines.length); i < lines.length; i += 1) {
+      const l = lines[i];
+      if (remove.has(i)) {
+        region.push(i);
+        continue;
+      }
+      if (/^\s*>\s*$/.test(l)) {
+        region.push(i);
+        hasNote = true;
+        continue;
+      }
+      if (l.trim() === "") {
+        region.push(i);
+        continue;
+      }
+      break;
+    }
+    if (hasNote) {
+      for (let i = region.length - 1; i >= 0; i -= 1)
+        lines.splice(region[i], 1);
+    }
+    return { text: lines.join(nl), lines: [] };
+  }
   const common = Math.min(sorted.length, fresh.length);
   const prefixes = [];
   for (let i = 0; i < fresh.length; i += 1) {
@@ -791,11 +820,23 @@ function makeSettings() {
     barColorDone: DEFAULT_BAR_DONE,
     barColorTodo: DEFAULT_BAR_TODO,
     fontSize: DEFAULT_FONT_SIZE,
-    linkNoteTask: false
+    linkNoteTask: false,
+    noteHintRead: false,
+    noteHoverPreview: false,
+    toolbarIconOnly: false
   };
 }
 function getLinkNoteTask(s) {
   return s.linkNoteTask === true;
+}
+function getNoteHoverPreview(s) {
+  return s.noteHoverPreview === true;
+}
+function getToolbarIconOnly(s) {
+  return s.toolbarIconOnly === true;
+}
+function getNoteHintRead(s) {
+  return s.noteHintRead === true;
 }
 function parseBarRgb(raw) {
   const s = String(raw == null ? "" : raw).trim().toLowerCase();
@@ -1192,6 +1233,9 @@ function normalizeSettings(raw) {
   }
   const linkNote = raw.linkNoteTask;
   out.linkNoteTask = linkNote === true;
+  out.noteHintRead = raw.noteHintRead === true;
+  out.noteHoverPreview = raw.noteHoverPreview === true;
+  out.toolbarIconOnly = raw.toolbarIconOnly === true;
   const rawOrders = raw.taskOrder;
   if (rawOrders && typeof rawOrders === "object") {
     for (const [key, value] of Object.entries(rawOrders)) {
@@ -1661,6 +1705,38 @@ function hasRealChildren(item) {
       return true;
     return !ownTargets.has(noteTargetOf(c.link));
   });
+}
+function parseSearchQuery(query) {
+  const raw = String(query || "");
+  const excludes = [];
+  const collect = (words) => {
+    const and = [];
+    for (const w of words) {
+      if (w.startsWith("-") && w.length > 1)
+        excludes.push(w.slice(1).toLowerCase());
+      else if (w)
+        and.push(w.toLowerCase());
+    }
+    return and;
+  };
+  const groups = [];
+  for (const part of raw.split(/\s+OR\s+/)) {
+    const g = collect(part.trim().split(/\s+/));
+    if (g.length || !groups.length && part.trim().startsWith("-"))
+      groups.push(g);
+  }
+  if (!groups.length && !excludes.length)
+    return null;
+  return { groups, excludes };
+}
+function matchSearchQuery(hayLower, parsed) {
+  for (const ex of parsed.excludes) {
+    if (hayLower.includes(ex))
+      return false;
+  }
+  if (!parsed.groups.length)
+    return true;
+  return parsed.groups.some((g) => g.every((w) => hayLower.includes(w)));
 }
 async function loadPreview(app, link, source, mode = "include") {
   const empty = { link, file: null, text: "", tasks: [] };
@@ -2211,18 +2287,28 @@ var ProjectModal = class extends import_obsidian.Modal {
     this.contentEl.empty();
   }
 };
+function trimTrailingEmptyNotes(lines) {
+  var _a;
+  const out = (Array.isArray(lines) ? lines : []).slice();
+  while (out.length && String((_a = out[out.length - 1]) != null ? _a : "").trim() === "")
+    out.pop();
+  return out;
+}
 var TaskNoteModal = class extends import_obsidian.Modal {
-  constructor(app, heading, lines, onSave) {
+  constructor(app, plugin, heading, lines, onSave, startInEdit = false) {
     super(app);
+    this.plugin = plugin;
     this.heading = heading;
     this.lines = lines;
     this.onSave = onSave;
+    this.startInEdit = startInEdit;
     this.editing = false;
     this.lastSaved = null;
     this.area = null;
-    this.lines = Array.isArray(lines) ? lines.slice() : [];
-    this.editing = !this.lines.some((l) => String(l != null ? l : "").trim() !== "");
+    this.lines = trimTrailingEmptyNotes(Array.isArray(lines) ? lines : []);
+    this.editing = this.startInEdit || !this.lines.some((l) => String(l != null ? l : "").trim() !== "");
     this.lastSaved = this.editing ? "" : this.lines.join("\n");
+    this.hintExpanded = !getNoteHintRead(this.plugin.settings);
   }
   onOpen() {
     this.render();
@@ -2232,7 +2318,23 @@ var TaskNoteModal = class extends import_obsidian.Modal {
     el.empty();
     el.addClass("tlb-note-modal");
     el.createEl("h2", { text: this.heading || "任务备注" });
-    const hint = el.createDiv({ cls: "tlb-hint", text: "双击备注或点「编辑」进入编辑；编辑时自动保存，Esc / Ctrl+Enter 保存并关闭。" });
+    const hintWrap = el.createDiv({ cls: "tlb-hint-toggle" });
+    const head = hintWrap.createDiv({ cls: "tlb-hint-head" });
+    const arrow = head.createSpan({ cls: "tlb-hint-arrow", text: this.hintExpanded ? "▾" : "▸" });
+    head.createSpan({ cls: "tlb-hint-title", text: "操作说明" });
+    const hintBody = hintWrap.createDiv({ cls: "tlb-hint-body" });
+    const hint = hintBody.createDiv({ cls: "tlb-hint", text: "双击备注或点「编辑」进入编辑；编辑时自动保存，Esc / Ctrl+Enter 保存并关闭。" });
+    if (!this.hintExpanded)
+      hintBody.style.display = "none";
+    head.onclick = () => {
+      const show = hintBody.style.display === "none";
+      hintBody.style.display = show ? "" : "none";
+      arrow.textContent = show ? "▾" : "▸";
+      if (!show && !getNoteHintRead(this.plugin.settings)) {
+        this.plugin.settings.noteHintRead = true;
+        void this.plugin.save();
+      }
+    };
     if (!this.editing) {
       const box = el.createDiv({ cls: "tlb-note-box" });
       if (!this.lines.length) {
@@ -2247,7 +2349,6 @@ var TaskNoteModal = class extends import_obsidian.Modal {
       edit.onclick = () => this.beginEdit();
       const close = bar2.createEl("button", { text: "关闭" });
       close.onclick = () => this.close();
-      hint.textContent = "双击备注或点「编辑」进入编辑；编辑时自动保存，Esc / Ctrl+Enter 保存并关闭。";
       return;
     }
     const area = el.createEl("textarea", { cls: "tlb-note-area" });
@@ -2256,7 +2357,7 @@ var TaskNoteModal = class extends import_obsidian.Modal {
     this.area = area;
     const state = el.createDiv({ cls: "tlb-hint", text: "编辑中…（自动保存）" });
     area.oninput = () => {
-      this.lines = String(area.value || "").split(/\r?\n/);
+      this.lines = trimTrailingEmptyNotes(String(area.value || "").split(/\r?\n/));
       state.textContent = "已修改，自动保存中…";
       void this.save(true).then(() => {
         state.textContent = "已自动保存";
@@ -2294,14 +2395,19 @@ var TaskNoteModal = class extends import_obsidian.Modal {
   }
   async saveAndClose() {
     if (this.area) {
-      this.lines = String(this.area.value || "").split(/\r?\n/);
+      this.lines = trimTrailingEmptyNotes(String(this.area.value || "").split(/\r?\n/));
+    }
+    const snapshot = this.lines.join("\n");
+    if (snapshot === this.lastSaved && snapshot !== "") {
+      this.close();
+      return;
     }
     try {
       await this.onSave(this.lines.slice());
     } catch (_e) {
       new import_obsidian.Notice("备注保存失败");
     }
-    this.lastSaved = String(this.lines.join("\n"));
+    this.lastSaved = snapshot;
     this.close();
   }
   onClose() {
@@ -2333,6 +2439,17 @@ var BoardView = class extends import_obsidian.ItemView {
     this.pendingEdit = null;
     this.revealLine = null;
     this.revealTimer = null;
+    this.notePop = null;
+    this.notePopTimer = null;
+    this.noteCtrlHeld = false;
+    this.noteHoverRef = null;
+    this.notePopTask = null;
+    this.notePopHovered = false;
+    this.noteRows = /* @__PURE__ */ new WeakMap();
+    this.notePopAnchor = null;
+  }
+  onClose() {
+    this.hideNotePopover();
   }
   getViewType() {
     return VIEW_TYPE;
@@ -2344,7 +2461,78 @@ var BoardView = class extends import_obsidian.ItemView {
     return "list-checks";
   }
   async onOpen() {
+    this.registerDomEvent(window, "keydown", (e) => {
+      if (!e.ctrlKey && !e.metaKey)
+        return;
+      if (this.noteCtrlHeld)
+        return;
+      this.noteCtrlHeld = true;
+      const h = this.noteHoverRef;
+      if (h && !h.line.isConnected) {
+        this.noteHoverRef = null;
+        return;
+      }
+      if (h && this.notePopTask !== h.task)
+        this.showNotePopover(h.line, h.pv, h.task);
+    });
+    this.registerDomEvent(window, "keyup", (e) => {
+      if (e.ctrlKey || e.metaKey)
+        return;
+      this.noteCtrlHeld = false;
+      if (this.notePop && !this.notePopHovered)
+        this.scheduleHideNotePopover();
+    });
+    this.registerDomEvent(window, "blur", () => {
+      this.noteCtrlHeld = false;
+      this.hideNotePopover();
+    });
+    this.registerDomEvent(window, "pointerover", (e) => this.onNotePointer(e, "over"));
+    this.registerDomEvent(window, "pointermove", (e) => this.onNotePointer(e, "move"));
+    this.registerDomEvent(window, "pointerdown", (e) => this.onNotePointer(e, "down"));
+    this.registerDomEvent(window, "pointerout", (e) => this.onNotePointer(e, "out"));
+    this.registerDomEvent(window, "scroll", () => this.positionNotePopover(), true);
+    this.registerDomEvent(window, "resize", () => this.positionNotePopover());
     await this.render();
+  }
+  noteRowFrom(e) {
+    const target = e.target;
+    if (!target || typeof target.closest !== "function")
+      return null;
+    const row = target.closest("[data-tlb-note-row]");
+    if (!row)
+      return null;
+    const ref = this.noteRows.get(row);
+    return ref ? { line: row, pv: ref.pv, task: ref.task } : null;
+  }
+  onNotePointer(e, kind) {
+    const row = this.noteRowFrom(e);
+    if (kind === "out") {
+      if (!row)
+        return;
+      const rt = e.relatedTarget;
+      if (rt && row.line.contains(rt))
+        return;
+      if (this.noteHoverRef && this.noteHoverRef.line === row.line)
+        this.noteHoverRef = null;
+      if (this.notePop && rt && this.notePop.contains(rt)) {
+        this.cancelHideNotePopover();
+        return;
+      }
+      if (this.notePopHovered)
+        return;
+      this.scheduleHideNotePopover();
+      return;
+    }
+    if (!row)
+      return;
+    this.noteHoverRef = row;
+    if (!(e.ctrlKey || e.metaKey || this.noteCtrlHeld))
+      return;
+    if (this.notePop && this.notePopTask === row.task) {
+      this.cancelHideNotePopover();
+      return;
+    }
+    this.showNotePopover(row.line, row.pv, row.task);
   }
   async previewFor(item) {
     let pv = this.previews.get(item.id);
@@ -2417,14 +2605,27 @@ var BoardView = class extends import_obsidian.ItemView {
   }
   async render() {
     const el = this.contentEl;
+    this.hideNotePopover();
+    this.noteHoverRef = null;
     el.empty();
     el.addClass("tlb-view");
     applyBarColors(el, this.plugin.settings);
     el.style.setProperty("--tlb-font-size", getFontSize(this.plugin.settings) + "px");
     const bar = el.createDiv({ cls: "tlb-toolbar" });
-    const add = bar.createEl("button", { cls: "tlb-btn", text: "＋ 添加项目" });
+    const iconOnly = getToolbarIconOnly(this.plugin.settings);
+    const mkBtn = (icon, label, extraCls = "") => {
+      const b = bar.createEl("button", { cls: "tlb-btn" + (extraCls ? " " + extraCls : "") });
+      if (iconOnly) {
+        b.addClass("tlb-btn-icon");
+        (0, import_obsidian.setIcon)(b, icon);
+      } else
+        b.textContent = label;
+      return b;
+    };
+    const add = mkBtn("plus", "＋ 添加项目");
+    add.title = "添加项目";
     add.onclick = () => this.editProject(null, null);
-    const refresh = bar.createEl("button", { cls: "tlb-btn", text: "↻ 刷新" });
+    const refresh = mkBtn("refresh-cw", "↻ 刷新");
     refresh.title = "重读笔记并按标题派生规则合并子项目（只增改、不复活已删除项），完成后全部折叠";
     refresh.onclick = async () => {
       clearDocCache();
@@ -2435,7 +2636,8 @@ var BoardView = class extends import_obsidian.ItemView {
       await this.plugin.save();
       await this.render();
     };
-    const settings = bar.createEl("button", { cls: "tlb-btn", text: "设置" });
+    const settings = mkBtn("settings", "设置");
+    settings.title = "打开插件设置";
     settings.onclick = () => {
       const app2 = this.app;
       try {
@@ -2452,14 +2654,16 @@ var BoardView = class extends import_obsidian.ItemView {
     const total = countAll(this.plugin.settings);
     const totalLabel = bar.createEl("span", { cls: "tlb-count", text: "共 " + total + " 项" });
     totalLabel.title = "项目树中的项目/子项目总数（不是搜索结果数；搜索结果条显示在工具栏下方，删除关键词后即隐藏）";
-    const fold = bar.createEl("button", { cls: "tlb-btn tlb-fold-btn", text: "⇱ 折叠全部" });
+    const fold = mkBtn("chevrons-down-up", "⇱ 折叠全部", "tlb-fold-btn");
     fold.title = "一键折叠全部项目和任务（可绑定快捷键：折叠/展开全部项目和任务）";
     fold.onclick = () => void this.plugin.toggleAllPanels();
-    const linkBtn = bar.createEl("button", { cls: "tlb-btn tlb-link-btn", text: "关联" });
+    const linkBtn = mkBtn("link", "关联", "tlb-link-btn");
     const paintLinkBtn = () => {
       const on = getLinkNoteTask(this.plugin.settings);
       linkBtn.classList.toggle("tlb-link-on", on);
       linkBtn.classList.toggle("tlb-link-off", !on);
+      if (iconOnly)
+        (0, import_obsidian.setIcon)(linkBtn, on ? "link" : "link-off");
       linkBtn.title = on ? "任务笔记与任务项关联：已开启——分屏时点击笔记里的任务行，看板自动定位高亮。点击关闭" : "任务笔记与任务项关联：已关闭。点击开启";
     };
     paintLinkBtn();
@@ -2468,8 +2672,8 @@ var BoardView = class extends import_obsidian.ItemView {
       void this.plugin.save().then(paintLinkBtn);
     };
     const search = bar.createEl("input", { cls: "tlb-search", type: "search" });
-    search.placeholder = "搜索项目 / 任务 / 备注关键词";
-    search.title = "搜索整个项目清单：项目名、关联笔记、任务文本与备注行；点结果定位跳转";
+    search.placeholder = "搜索项目 / 任务 / 备注（空格=并且，OR=或者，-排除）";
+    search.title = "多关键词搜索（0.3.8，与 Ob 原生一致）：空格分隔=并且（如「会议 工作」）；大写 OR=或者（如「会议 OR 工作」）；-前缀=排除（如「会议 -工作」）。范围：项目名、关联笔记、任务文本与备注行；点结果定位跳转";
     search.value = this.searchText;
     const onSearchInput = () => {
       this.searchText = search.value || "";
@@ -2803,6 +3007,8 @@ var BoardView = class extends import_obsidian.ItemView {
       return;
     box.empty();
     const q = String(query || "").trim().toLowerCase();
+    const parsedQ = parseSearchQuery(String(query || ""));
+    const hayMatch = (hay) => parsedQ ? matchSearchQuery(hay.toLowerCase(), parsedQ) : hay.toLowerCase().includes(q);
     const clearBtn = this.contentEl.querySelector("button.tlb-search-clear");
     if (clearBtn) {
       if (q)
@@ -2810,7 +3016,7 @@ var BoardView = class extends import_obsidian.ItemView {
       else
         clearBtn.addClass("tlb-search-clear-off");
     }
-    if (!q) {
+    if (!q || !parsedQ) {
       box.addClass("tlb-search-hidden");
       this.searchPage = 0;
       this.searchHits = [];
@@ -2822,7 +3028,7 @@ var BoardView = class extends import_obsidian.ItemView {
       for (const item of list) {
         const name = displayName(item);
         const noteText = (item.link || "").replace(/\[\[|\]\]/g, "");
-        if ((name + " " + noteText).toLowerCase().includes(q)) {
+        if (hayMatch(name + " " + noteText)) {
           hits.push({ kind: "project", label: name || "手工行", detail: noteText || "无关联笔记", projectId: item.id, line: -1, task: null, notePath: "" });
         }
         const pv = await this.previewFor(item);
@@ -2831,8 +3037,8 @@ var BoardView = class extends import_obsidian.ItemView {
           flattenTasks(pv.tasks, "", flat);
           for (const f of flat) {
             const notes = (f.task.notes || []).join(" ");
-            const hay = (f.task.text + " " + notes + " " + pv.file.basename).toLowerCase();
-            if (hay.includes(q)) {
+            const hay = f.task.text + " " + notes + " " + pv.file.basename;
+            if (hayMatch(hay)) {
               const key = (pv.file ? pv.file.path : "link:" + item.link) + "#" + f.task.line + "#" + f.task.text;
               if (seenTasks.has(key))
                 continue;
@@ -2902,6 +3108,7 @@ var BoardView = class extends import_obsidian.ItemView {
         if (pv) {
           const src = row.createEl("button", { cls: "tlb-op", text: "↗源笔记", title: "打开源笔记并定位该任务行" });
           src.onclick = () => void this.jumpToTask(pv, hit.task);
+          this.bindNoteHover(row, pv, hit.task);
         }
       }
     }
@@ -3427,29 +3634,14 @@ var BoardView = class extends import_obsidian.ItemView {
       new import_obsidian.Notice("原项目已被删除");
       return;
     }
-    const changed = this.expandAncestors(ref.projectId);
-    if (changed)
-      await this.plugin.save();
     if (ref.kind === "project") {
+      const changed = this.expandAncestors(ref.projectId);
+      if (changed)
+        await this.plugin.save();
       await this.focusProject(ref.projectId);
       return;
     }
-    this.openPreview(ref.projectId);
-    await this.render();
-    let target = byData(this.contentEl, '.tlb-task-row[data-project="' + ref.projectId + '"]', "line", ref.line);
-    if (!target) {
-      const sameLine = Array.from(this.contentEl.querySelectorAll(".tlb-task-row")).find((el) => el.dataset.line === String(ref.line));
-      if (sameLine)
-        target = sameLine;
-    }
-    if (target) {
-      target.addClass("tlb-task-flash");
-      if (typeof target.scrollIntoView === "function")
-        target.scrollIntoView({ block: "center" });
-      this.flashOff(target);
-    } else {
-      new import_obsidian.Notice("已展开原项目；该任务行可能已被移动或删除");
-    }
+    await this.focusTask(ref.projectId, ref.line, ref.anchor || ref.text);
   }
   openPreview(id) {
     this.collapsePreviousExpand(id);
@@ -3512,6 +3704,124 @@ var BoardView = class extends import_obsidian.ItemView {
       await leaf.openFile(pv.file);
     }
   }
+  hideNotePopover() {
+    if (this.notePopTimer !== null) {
+      const w = this.contentEl.ownerDocument.defaultView;
+      if (w && typeof w.clearTimeout === "function")
+        w.clearTimeout(this.notePopTimer);
+      this.notePopTimer = null;
+    }
+    if (this.notePop) {
+      this.notePop.remove();
+      this.notePop = null;
+    }
+    this.notePopTask = null;
+    this.notePopHovered = false;
+    this.notePopAnchor = null;
+  }
+  scheduleHideNotePopover() {
+    if (this.notePopTimer !== null)
+      return;
+    const w = this.contentEl.ownerDocument.defaultView;
+    if (!w || typeof w.setTimeout !== "function") {
+      this.hideNotePopover();
+      return;
+    }
+    this.notePopTimer = w.setTimeout(() => {
+      this.notePopTimer = null;
+      this.hideNotePopover();
+    }, 120);
+  }
+  cancelHideNotePopover() {
+    if (this.notePopTimer !== null) {
+      const w = this.contentEl.ownerDocument.defaultView;
+      if (w && typeof w.clearTimeout === "function")
+        w.clearTimeout(this.notePopTimer);
+      this.notePopTimer = null;
+    }
+  }
+  showNotePopover(line2, pv, task) {
+    if (!line2.isConnected)
+      return;
+    this.hideNotePopover();
+    const notes = task.notes || [];
+    const doc = this.contentEl.ownerDocument;
+    const pop = doc.createElement("div");
+    pop.className = "tlb-note-popover";
+    pop.createDiv({ cls: "tlb-note-pop-head", text: (task.text || "（空清单项）").slice(0, 40) });
+    const body = pop.createDiv({ cls: "tlb-note-pop-body" });
+    if (notes.length) {
+      for (const n of notes)
+        body.createDiv({ cls: "tlb-note-line", text: String(n != null ? n : "") });
+      body.createDiv({ cls: "tlb-hint", text: "双击进入备注编辑" });
+    } else {
+      body.createDiv({ cls: "tlb-hint", text: "（暂无备注）双击可添加" });
+    }
+    pop.ondblclick = (e) => {
+      e.stopPropagation();
+      this.hideNotePopover();
+      this.openTaskNote(pv, task, true);
+    };
+    pop.onpointerenter = () => {
+      this.notePopHovered = true;
+      this.cancelHideNotePopover();
+    };
+    pop.onpointerleave = () => {
+      this.notePopHovered = false;
+      this.scheduleHideNotePopover();
+    };
+    this.notePop = pop;
+    this.notePopTask = task;
+    this.notePopAnchor = line2;
+    doc.body.appendChild(pop);
+    this.positionNotePopover();
+  }
+  positionNotePopover() {
+    const pop = this.notePop;
+    const anchor = this.notePopAnchor;
+    if (!pop || !anchor)
+      return;
+    if (!anchor.isConnected) {
+      this.hideNotePopover();
+      return;
+    }
+    const w = this.contentEl.ownerDocument.defaultView;
+    const vw = w ? w.innerWidth : 0;
+    const vh = w ? w.innerHeight : 0;
+    const ar = anchor.getBoundingClientRect();
+    const pr = this.contentEl.getBoundingClientRect();
+    if (ar.height > 0 && pr.height > 0 && (ar.bottom <= pr.top || ar.top >= pr.bottom)) {
+      this.hideNotePopover();
+      return;
+    }
+    const margin = 8;
+    const gap = 4;
+    const pw = pop.offsetWidth || 320;
+    const ph = pop.offsetHeight || 0;
+    if (vw > 0 && vh > 0) {
+      let left = Math.min(Math.max(ar.left, margin), Math.max(margin, vw - pw - margin));
+      let top = ar.bottom + gap;
+      const fitsBelow = top + ph <= vh - margin;
+      const fitsAbove = ar.top - gap - ph >= margin;
+      if (!fitsBelow && fitsAbove)
+        top = ar.top - gap - ph;
+      else if (!fitsBelow && !fitsAbove) {
+        top = ar.top - ph / 2 >= margin ? Math.max(margin, ar.top - ph / 2) : margin;
+      }
+      top = Math.max(margin, Math.min(top, Math.max(margin, vh - ph - margin)));
+      pop.style.left = Math.round(left) + "px";
+      pop.style.top = Math.round(top) + "px";
+    } else {
+      pop.style.left = "0px";
+      pop.style.top = "0px";
+    }
+  }
+  bindNoteHover(el, pv, task) {
+    if (!import_obsidian.Platform.isDesktop || !getNoteHoverPreview(this.plugin.settings))
+      return;
+    el.dataset.tlbNoteRow = "1";
+    this.noteRows.set(el, { pv, task });
+  }
   beginEdit(text, pv, t) {
     const input = this.contentEl.ownerDocument.createElement("input");
     input.type = "text";
@@ -3542,12 +3852,12 @@ var BoardView = class extends import_obsidian.ItemView {
         void commit(true);
     };
   }
-  openTaskNote(pv, task) {
+  openTaskNote(pv, task, startInEdit = false) {
     if (!pv.file) {
       new import_obsidian.Notice("该任务没有关联笔记，无法编辑备注");
       return;
     }
-    new TaskNoteModal(this.app, task.text || "（空清单项）", task.notes.slice(), async (lines) => {
+    new TaskNoteModal(this.app, this.plugin, task.text || "（空清单项）", task.notes.slice(), async (lines) => {
       const raw = pv.text.split(/\r?\n/)[task.line] || "";
       const applied = applyNoteLines(pv.text, task.line, task.noteLines, lines, noteFallbackPrefix(raw));
       if (applied.text === pv.text)
@@ -3563,7 +3873,7 @@ var BoardView = class extends import_obsidian.ItemView {
       task.notes = lines.slice();
       clearDocCache(pv.file.path);
       await this.plugin.refreshViews();
-    }).open();
+    }, startInEdit).open();
   }
   async insertTask(pv, task, asChild, id) {
     if (!pv.file) {
@@ -3847,11 +4157,16 @@ var BoardView = class extends import_obsidian.ItemView {
       if (isEmpty) {
         text.createSpan({ cls: "tlb-task-empty-ph", text: "（空清单项，点击填写）" });
       }
-      text.title = "点击编辑；Ctrl/Cmd+Enter 跳到源笔记该行";
+      text.title = "点击编辑；Ctrl/Cmd+点击跳到源笔记该行（0.3.8）";
       text.onclick = (e) => {
         e.stopPropagation();
+        if (e.ctrlKey || e.metaKey) {
+          void this.jumpToTask(opv, t);
+          return;
+        }
         this.beginEdit(text, opv, t);
       };
+      this.bindNoteHover(line2, opv, t);
       if (autoEdit)
         this.beginEdit(text, opv, t);
       line2.oncontextmenu = (e) => {
@@ -4424,6 +4739,24 @@ var TaskListSettingTab = class extends import_obsidian.PluginSettingTab {
       t.setValue(getLinkNoteTask(this.plugin.settings));
       t.onChange(async (v) => {
         this.plugin.settings.linkNoteTask = v;
+        await this.plugin.save();
+        await this.plugin.refreshViews();
+      });
+      return t;
+    });
+    new import_obsidian.Setting(containerEl).setName("备注快速预览").setDesc("桌面端专用（0.3.8）：按住 Ctrl（或 Cmd）并把鼠标悬停在任务行上，弹出悬浮小窗显示该任务的备注内容；鼠标移入悬浮窗后双击即进入备注编辑状态。移动端不支持此操作，仍通过任务行的 ☰ 按钮预览/编辑备注。").addToggle((t) => {
+      t.setValue(getNoteHoverPreview(this.plugin.settings));
+      t.onChange(async (v) => {
+        this.plugin.settings.noteHoverPreview = v;
+        await this.plugin.save();
+        await this.plugin.refreshViews();
+      });
+      return t;
+    });
+    new import_obsidian.Setting(containerEl).setName("顶部按钮图标显示").setDesc("开启后（0.3.8），看板顶部工具栏的「添加项目 / 刷新 / 设置 / 折叠全部 / 关联」按钮只显示图标不显示文字（悬停查看提示，「关联」开关用图标状态区分开/关），在手机等窄屏上节省显示空间。").addToggle((t) => {
+      t.setValue(getToolbarIconOnly(this.plugin.settings));
+      t.onChange(async (v) => {
+        this.plugin.settings.toolbarIconOnly = v;
         await this.plugin.save();
         await this.plugin.refreshViews();
       });

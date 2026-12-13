@@ -1447,6 +1447,38 @@ export function applyNoteLines(
     .filter((n) => Number.isInteger(n) && n >= 0 && n < lines.length)
     .sort((a, b) => a - b);
   const fresh = (Array.isArray(newNotes) ? newNotes : []).map((s) => String(s ?? ""));
+  // 0.3.10: an EMPTY note removes the whole note region — the note lines
+  // themselves PLUS any blank / quote-only residue lines directly after the
+  // task (the 0.3.8 bug stacked "\t> " + blank pairs there). Restores the
+  // plain no-blank-line look between plain list items. A task that never had
+  // notes (region is all blank, nothing to remove) is left untouched.
+  if (fresh.length === 0) {
+    const remove = new Set(sorted);
+    const region: number[] = [];
+    let hasNote = sorted.length > 0;
+    for (let i = Math.min(taskLine + 1, lines.length); i < lines.length; i += 1) {
+      const l = lines[i];
+      if (remove.has(i)) {
+        region.push(i);
+        continue;
+      }
+      if (/^\s*>\s*$/.test(l)) {
+        // leftover empty "> " line — note-feature residue
+        region.push(i);
+        hasNote = true;
+        continue;
+      }
+      if (l.trim() === "") {
+        region.push(i);
+        continue;
+      }
+      break;
+    }
+    if (hasNote) {
+      for (let i = region.length - 1; i >= 0; i -= 1) lines.splice(region[i], 1);
+    }
+    return { text: lines.join(nl), lines: [] };
+  }
   const common = Math.min(sorted.length, fresh.length);
   const prefixes: string[] = [];
   for (let i = 0; i < fresh.length; i += 1) {

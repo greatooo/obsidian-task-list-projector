@@ -1,6 +1,6 @@
 # Task List Projector（插件 id `tasklist-projector`）
 
-> **v0.3.6**，2026-12-06。[下载全部版本](https://github.com/greatooo/obsidian-task-list-projector/releases)。
+> **v0.4.1**，2026-12-13。[下载全部版本](https://github.com/greatooo/obsidian-task-list-projector/releases)。
 > 📖 **完整使用说明：[TLP（Task List Projector）使用说明.md](TLP%EF%BC%88Task%20List%20Projector%EF%BC%89%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md)** —— 安装、每个按钮怎么用、设置项、常见问题都在这里；下方是功能简介与历史版本要点。
 > 逐版变更见 [CHANGELOG.md](CHANGELOG.md)；源码与开发过程在作者本地库，仓库内提供构建脚本与源码文件。
 

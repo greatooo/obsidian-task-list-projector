@@ -13,11 +13,13 @@ import {
   Menu,
   Modal,
   Notice,
+  Platform,
   Plugin,
   PluginSettingTab,
   Setting,
   TFile,
   WorkspaceLeaf,
+  setIcon,
 } from "obsidian";
 import {
   DoneNode,
@@ -58,6 +60,9 @@ import {
   getFabPos,
   setFabPos,
   getNoAggregateChildren,
+  getNoteHintRead,
+  getNoteHoverPreview,
+  getToolbarIconOnly,
   getExclusiveExpand,
   getExpandHeadings,
   getDeleteChildrenOnLinkRemove,
@@ -267,6 +272,46 @@ function hasRealChildren(item: ProjectItem): boolean {
     if (!(sub && sub.path && !sub.heading && !sub.block)) return true;
     return !ownTargets.has(noteTargetOf(c.link));
   });
+}
+
+/**
+ * 0.3.8: multi-keyword search, mirroring Obsidian's native search grammar:
+ *   空格分隔 = AND（默认）        e.g. 会议 工作
+ *   大写 OR = 或者（含其一即可）  e.g. 会议 OR 工作
+ *   -前缀   = 排除（NOT）        e.g. 会议 -工作
+ * OR splits top-level groups (AND inside each group); `-` words are GLOBAL
+ * excludes applied to every group. A query with only `-` words matches
+ * anything not containing them. Returns null for an effectively empty query.
+ */
+export function parseSearchQuery(query: string): { groups: string[][]; excludes: string[] } | null {
+  const raw = String(query || "");
+  const excludes: string[] = [];
+  const collect = (words: string[]): string[] => {
+    const and: string[] = [];
+    for (const w of words) {
+      if (w.startsWith("-") && w.length > 1) excludes.push(w.slice(1).toLowerCase());
+      else if (w) and.push(w.toLowerCase());
+    }
+    return and;
+  };
+  const groups: string[][] = [];
+  for (const part of raw.split(/\s+OR\s+/)) {
+    const g = collect(part.trim().split(/\s+/));
+    // A group that only contained -words still keeps the excludes; it adds
+    // no AND terms, so skip it unless the whole query has no groups at all.
+    if (g.length || (!groups.length && part.trim().startsWith("-"))) groups.push(g);
+  }
+  if (!groups.length && !excludes.length) return null;
+  return { groups, excludes };
+}
+
+/** 0.3.8: does a haystack (lowercased) satisfy a parsed multi-keyword query? */
+export function matchSearchQuery(hayLower: string, parsed: { groups: string[][]; excludes: string[] }): boolean {
+  for (const ex of parsed.excludes) {
+    if (hayLower.includes(ex)) return false;
+  }
+  if (!parsed.groups.length) return true; // only excludes: match all others
+  return parsed.groups.some((g) => g.every((w) => hayLower.includes(w)));
 }
 
 async function loadPreview(
@@ -882,6 +927,19 @@ class ProjectModal extends Modal {
 }
 
 /**
+ * 0.3.9: trailing blank lines in the note textarea are meaningless — the
+ * note block always gets exactly ONE separator line after it. Keeping trailing
+ * empties in the round-trip (they live in task.notes but are dropped by the
+ * re-parse) stacked one more "> " + blank pair onto the note block on EVERY
+ * open+save cycle. Trim them once, at the source.
+ */
+function trimTrailingEmptyNotes(lines: string[]): string[] {
+  const out = (Array.isArray(lines) ? lines : []).slice();
+  while (out.length && String(out[out.length - 1] ?? "").trim() === "") out.pop();
+  return out;
+}
+
+/**
  * 0.2.4: task note detail window. Browse mode renders gogoga note lines;
  * double-click (or the 编辑 button) switches to edit mode with auto-save.
  * Esc and Ctrl/Cmd+Enter both save and close the window.
@@ -890,18 +948,27 @@ class TaskNoteModal extends Modal {
   private editing = false;
   private lastSaved: string | null = null;
   private area: HTMLTextAreaElement | null = null;
+  /** 0.3.7: one-shot hint visibility for THIS modal instance. */
+  private hintExpanded: boolean;
   constructor(
     app: App,
+    private plugin: TaskListPlugin,
     private heading: string,
     private lines: string[],
-    private onSave: (lines: string[]) => Promise<void>
+    private onSave: (lines: string[]) => Promise<void>,
+    /** 0.3.8: the Ctrl+hover popover double-click jumps straight into editing. */
+    private startInEdit = false
   ) {
     super(app);
     // 0.2.5: a task without notes opens straight into edit mode; existing
     // notes still open in browse mode until double-click / 编辑.
-    this.lines = Array.isArray(lines) ? lines.slice() : [];
-    this.editing = !this.lines.some((l) => String(l ?? "").trim() !== "");
+    this.lines = trimTrailingEmptyNotes(Array.isArray(lines) ? lines : []);
+    this.editing = this.startInEdit || !this.lines.some((l) => String(l ?? "").trim() !== "");
     this.lastSaved = this.editing ? "" : this.lines.join("\n");
+    // 0.3.7: the hint expands on FIRST use only. Once the user folds the
+    // expanded hint once (noteHintRead=true), later modals start collapsed;
+    // expanding again is one-shot and does NOT persist.
+    this.hintExpanded = !getNoteHintRead(this.plugin.settings);
   }
 
   onOpen(): void {
@@ -913,7 +980,27 @@ class TaskNoteModal extends Modal {
     el.empty();
     el.addClass("tlb-note-modal");
     el.createEl("h2", { text: this.heading || "任务备注" });
-    const hint = el.createDiv({ cls: "tlb-hint", text: "双击备注或点「编辑」进入编辑；编辑时自动保存，Esc / Ctrl+Enter 保存并关闭。" });
+    // 0.3.7: collapsible hint — triangle header + one-shot body.
+    const hintWrap = el.createDiv({ cls: "tlb-hint-toggle" });
+    const head = hintWrap.createDiv({ cls: "tlb-hint-head" });
+    const arrow = head.createSpan({ cls: "tlb-hint-arrow", text: this.hintExpanded ? "▾" : "▸" });
+    head.createSpan({ cls: "tlb-hint-title", text: "操作说明" });
+    const hintBody = hintWrap.createDiv({ cls: "tlb-hint-body" });
+    const hint = hintBody.createDiv({ cls: "tlb-hint", text: "双击备注或点「编辑」进入编辑；编辑时自动保存，Esc / Ctrl+Enter 保存并关闭。" });
+    if (!this.hintExpanded) hintBody.style.display = "none";
+    head.onclick = () => {
+      const show = hintBody.style.display === "none";
+      hintBody.style.display = show ? "" : "none";
+      arrow.textContent = show ? "▾" : "▸";
+      // Folding the EXPANDED hint (first use) marks it read: the hint then
+      // starts collapsed in every later modal. Re-expanding a collapsed hint
+      // is one-shot and keeps noteHintRead untouched, so the next modal
+      // hides the hint again.
+      if (!show && !getNoteHintRead(this.plugin.settings)) {
+        this.plugin.settings.noteHintRead = true;
+        void this.plugin.save();
+      }
+    };
 
     if (!this.editing) {
       const box = el.createDiv({ cls: "tlb-note-box" });
@@ -928,7 +1015,6 @@ class TaskNoteModal extends Modal {
       edit.onclick = () => this.beginEdit();
       const close = bar.createEl("button", { text: "关闭" });
       close.onclick = () => this.close();
-      hint.textContent = "双击备注或点「编辑」进入编辑；编辑时自动保存，Esc / Ctrl+Enter 保存并关闭。";
       return;
     }
 
@@ -938,7 +1024,8 @@ class TaskNoteModal extends Modal {
     this.area = area;
     const state = el.createDiv({ cls: "tlb-hint", text: "编辑中…（自动保存）" });
     area.oninput = () => {
-      this.lines = String(area.value || "").split(/\r?\n/);
+      // 0.3.9: trailing empties are trimmed so auto-save never stores them.
+      this.lines = trimTrailingEmptyNotes(String(area.value || "").split(/\r?\n/));
       state.textContent = "已修改，自动保存中…";
       void this.save(true).then(() => { state.textContent = "已自动保存"; });
     };
@@ -977,14 +1064,25 @@ class TaskNoteModal extends Modal {
 
   private async saveAndClose(): Promise<void> {
     if (this.area) {
-      this.lines = String(this.area.value || "").split(/\r?\n/);
+      // 0.3.9: trim trailing empties BEFORE the unchanged check — an open+
+      // save with no edits must not touch the note at all (no blank stacking).
+      this.lines = trimTrailingEmptyNotes(String(this.area.value || "").split(/\r?\n/));
+    }
+    const snapshot = this.lines.join("\n");
+    // 0.3.10: an EMPTY snapshot still goes through onSave — the core wipes the
+    // whole note region (note lines + leftover "> " lines + blank separators),
+    // so opening an empty note and closing it cleans stale blanks instead of
+    // stacking them. Non-empty unchanged content still skips the write.
+    if (snapshot === this.lastSaved && snapshot !== "") {
+      this.close();
+      return;
     }
     try {
       await this.onSave(this.lines.slice());
     } catch (_e) {
       new Notice("备注保存失败");
     }
-    this.lastSaved = String(this.lines.join("\n"));
+    this.lastSaved = snapshot;
     this.close();
   }
 
@@ -1030,8 +1128,33 @@ class BoardView extends ItemView {
   private revealLine: { id: string; line: number; text: string } | null = null;
   /** 0.2.7: single deadline that owns the reveal window (see armReveal). */
   private revealTimer: number | null = null;
+  /** 0.3.8: Ctrl+hover quick note preview popover (desktop only). */
+  private notePop: HTMLElement | null = null;
+  private notePopTimer: number | null = null;
+  /** 0.3.9: track the Ctrl/Cmd key state + currently hovered row. Pointerover
+   * alone only fires when ENTERING a row, so pressing Ctrl after the pointer
+   * already sat still on a row never popped the preview. With the key state
+   * tracked, keydown (and any pointermove) can open it instead. */
+  private noteCtrlHeld = false;
+  private noteHoverRef: { line: HTMLElement; pv: PreviewData; task: PreviewTask } | null = null;
+  /** 0.3.9: task whose popover is currently open (dedupes pointermove re-shows). */
+  private notePopTask: PreviewTask | null = null;
+  /** 0.3.10: pointer is currently inside the open popover — keep it open even
+   * after Ctrl is released, until the pointer leaves the popover. */
+  private notePopHovered = false;
+  /** 0.4.1: rows that can pop the preview, keyed by row element. One
+   * window-level delegated listener resolves the row under the pointer from
+   * this map, so a repainted row can never lose its hover wiring. */
+  private noteRows = new WeakMap<HTMLElement, { pv: PreviewData; task: PreviewTask }>();
+  /** 0.4.1: the row the open popover is pinned to (repositioned on scroll). */
+  private notePopAnchor: HTMLElement | null = null;
   constructor(leaf: WorkspaceLeaf, private plugin: TaskListPlugin) {
     super(leaf);
+  }
+
+  /** 0.4.1: the popover lives in the document body, outside this view — remove it with the view. */
+  onClose(): void {
+    this.hideNotePopover();
   }
 
   getViewType(): string {
@@ -1045,7 +1168,86 @@ class BoardView extends ItemView {
   }
 
   async onOpen(): Promise<void> {
+    // 0.3.9: keep the Ctrl/Cmd state for the note quick-preview. Pressing Ctrl
+    // while the pointer already rests on a task row must pop the preview even
+    // though pointerover will not fire again until the pointer moves.
+    this.registerDomEvent(window, "keydown", (e: KeyboardEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      if (this.noteCtrlHeld) return;
+      this.noteCtrlHeld = true;
+      const h = this.noteHoverRef;
+      // 0.4.1: never pop for a row that is gone (repainted / closed view).
+      if (h && !h.line.isConnected) {
+        this.noteHoverRef = null;
+        return;
+      }
+      if (h && this.notePopTask !== h.task) this.showNotePopover(h.line, h.pv, h.task);
+    });
+    this.registerDomEvent(window, "keyup", (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey) return;
+      this.noteCtrlHeld = false;
+      // 0.3.10: the pointer sitting INSIDE the popover keeps it open — only
+      // leaving the popover dismisses it. On a row (or elsewhere) the old
+      // delayed hide still applies.
+      if (this.notePop && !this.notePopHovered) this.scheduleHideNotePopover();
+    });
+    this.registerDomEvent(window, "blur", () => {
+      this.noteCtrlHeld = false;
+      this.hideNotePopover();
+    });
+    // 0.4.1: DELEGATED pointer tracking on the view window. One listener per
+    // event resolves the row under the pointer from the row registry
+    // (bindNoteHover), so the wiring cannot be lost by a repaint, a child
+    // element or a handler that got overwritten. `pointerdown` covers the
+    // "Ctrl + left button on the task" gesture as well as plain hovering.
+    this.registerDomEvent(window, "pointerover", (e: PointerEvent) => this.onNotePointer(e, "over"));
+    this.registerDomEvent(window, "pointermove", (e: PointerEvent) => this.onNotePointer(e, "move"));
+    this.registerDomEvent(window, "pointerdown", (e: PointerEvent) => this.onNotePointer(e, "down"));
+    this.registerDomEvent(window, "pointerout", (e: PointerEvent) => this.onNotePointer(e, "out"));
+    // 0.4.1: the popover is pinned to its row in viewport coordinates, so it
+    // must follow the row whenever the board scrolls or the window resizes.
+    this.registerDomEvent(window, "scroll", () => this.positionNotePopover(), true);
+    this.registerDomEvent(window, "resize", () => this.positionNotePopover());
     await this.render();
+  }
+
+  /** 0.4.1: resolve the preview-able row under the pointer (rows register via bindNoteHover). */
+  private noteRowFrom(e: Event): { line: HTMLElement; pv: PreviewData; task: PreviewTask } | null {
+    const target = e.target as Element | null;
+    if (!target || typeof target.closest !== "function") return null;
+    const row = target.closest("[data-tlb-note-row]") as HTMLElement | null;
+    if (!row) return null;
+    const ref = this.noteRows.get(row);
+    return ref ? { line: row, pv: ref.pv, task: ref.task } : null;
+  }
+
+  /** 0.4.1: one handler for pointerover / pointermove / pointerdown / pointerout. */
+  private onNotePointer(e: PointerEvent, kind: "over" | "move" | "down" | "out"): void {
+    const row = this.noteRowFrom(e);
+    if (kind === "out") {
+      if (!row) return;
+      // pointerout also fires when moving between children of the SAME row.
+      const rt = e.relatedTarget as Node | null;
+      if (rt && row.line.contains(rt)) return;
+      if (this.noteHoverRef && this.noteHoverRef.line === row.line) this.noteHoverRef = null;
+      // 0.3.10: moving into the popover keeps it open.
+      if (this.notePop && rt && this.notePop.contains(rt)) {
+        this.cancelHideNotePopover();
+        return;
+      }
+      if (this.notePopHovered) return;
+      this.scheduleHideNotePopover();
+      return;
+    }
+    if (!row) return;
+    this.noteHoverRef = row;
+    if (!(e.ctrlKey || e.metaKey || this.noteCtrlHeld)) return;
+    // Back on the row this popover belongs to: keep the one that is open.
+    if (this.notePop && this.notePopTask === row.task) {
+      this.cancelHideNotePopover();
+      return;
+    }
+    this.showNotePopover(row.line, row.pv, row.task);
   }
 
   /** Load (and cache) one project's own preview. */
@@ -1122,6 +1324,10 @@ class BoardView extends ItemView {
 
   async render(): Promise<void> {
     const el = this.contentEl;
+    // 0.3.8: a full repaint invalidates the Ctrl+hover popover anchor row.
+    this.hideNotePopover();
+    // 0.3.9: the hovered row element is detached by the repaint too.
+    this.noteHoverRef = null;
     el.empty();
     el.addClass("tlb-view");
     applyBarColors(el, this.plugin.settings);
@@ -1129,9 +1335,22 @@ class BoardView extends ItemView {
     el.style.setProperty("--tlb-font-size", getFontSize(this.plugin.settings) + "px");
 
     const bar = el.createDiv({ cls: "tlb-toolbar" });
-    const add = bar.createEl("button", { cls: "tlb-btn", text: "＋ 添加项目" });
+    // 0.3.8:「顶部按钮图标显示」— icons only, no text labels; titles keep
+    // the affordance. Especially useful on narrow phone toolbars.
+    const iconOnly = getToolbarIconOnly(this.plugin.settings);
+    const mkBtn = (icon: string, label: string, extraCls = ""): HTMLButtonElement => {
+      const b = bar.createEl("button", { cls: "tlb-btn" + (extraCls ? " " + extraCls : "") });
+      if (iconOnly) {
+        // NOTE: no :has() styling — this Obsidian build doesn't support it.
+        b.addClass("tlb-btn-icon");
+        setIcon(b, icon);
+      } else b.textContent = label;
+      return b;
+    };
+    const add = mkBtn("plus", "＋ 添加项目");
+    add.title = "添加项目";
     add.onclick = () => this.editProject(null, null);
-    const refresh = bar.createEl("button", { cls: "tlb-btn", text: "↻ 刷新" });
+    const refresh = mkBtn("refresh-cw", "↻ 刷新");
     refresh.title = "重读笔记并按标题派生规则合并子项目（只增改、不复活已删除项），完成后全部折叠";
     refresh.onclick = async () => {
       clearDocCache();
@@ -1145,7 +1364,8 @@ class BoardView extends ItemView {
       await this.plugin.save();
       await this.render();
     };
-    const settings = bar.createEl("button", { cls: "tlb-btn", text: "设置" });
+    const settings = mkBtn("settings", "设置");
+    settings.title = "打开插件设置";
     settings.onclick = () => {
       const app2 = this.app as App & { setting?: { open: () => void; openTabById: (id: string) => void } };
       try {
@@ -1164,17 +1384,19 @@ class BoardView extends ItemView {
     totalLabel.title = "项目树中的项目/子项目总数（不是搜索结果数；搜索结果条显示在工具栏下方，删除关键词后即隐藏）";
     // 0.1.7: desktop toolbar collapse button (same action as the floating one
     // and the registered command), so it is always reachable while browsing.
-    const fold = bar.createEl("button", { cls: "tlb-btn tlb-fold-btn", text: "⇱ 折叠全部" });
+    const fold = mkBtn("chevrons-down-up", "⇱ 折叠全部", "tlb-fold-btn");
     fold.title = "一键折叠全部项目和任务（可绑定快捷键：折叠/展开全部项目和任务）";
     fold.onclick = () => void this.plugin.toggleAllPanels();
     // 0.3.4: 关联 toggle — replaces the removed ⇄ swap button. It mirrors the
     // settings switch linkNoteTask: ON = plain "关联"; OFF = struck-through,
     // dimmed "关联" (reads as 不关联). Same data field, two ways to flip it.
-    const linkBtn = bar.createEl("button", { cls: "tlb-btn tlb-link-btn", text: "关联" });
+    const linkBtn = mkBtn("link", "关联", "tlb-link-btn");
     const paintLinkBtn = (): void => {
       const on = getLinkNoteTask(this.plugin.settings);
       linkBtn.classList.toggle("tlb-link-on", on);
       linkBtn.classList.toggle("tlb-link-off", !on);
+      // 0.3.8: in icon-only mode the icon itself carries the state.
+      if (iconOnly) setIcon(linkBtn, on ? "link" : "link-off");
       linkBtn.title = on
         ? "任务笔记与任务项关联：已开启——分屏时点击笔记里的任务行，看板自动定位高亮。点击关闭"
         : "任务笔记与任务项关联：已关闭。点击开启";
@@ -1186,8 +1408,8 @@ class BoardView extends ItemView {
     };
     // 0.1.6: whole-board search (project name / note / task text / note lines).
     const search = bar.createEl("input", { cls: "tlb-search", type: "search" });
-    search.placeholder = "搜索项目 / 任务 / 备注关键词";
-    search.title = "搜索整个项目清单：项目名、关联笔记、任务文本与备注行；点结果定位跳转";
+    search.placeholder = "搜索项目 / 任务 / 备注（空格=并且，OR=或者，-排除）";
+    search.title = "多关键词搜索（0.3.8，与 Ob 原生一致）：空格分隔=并且（如「会议 工作」）；大写 OR=或者（如「会议 OR 工作」）；-前缀=排除（如「会议 -工作」）。范围：项目名、关联笔记、任务文本与备注行；点结果定位跳转";
     search.value = this.searchText;
     const onSearchInput = (): void => {
       this.searchText = search.value || "";
@@ -1553,6 +1775,12 @@ class BoardView extends ItemView {
     if (!box) return;
     box.empty();
     const q = String(query || "").trim().toLowerCase();
+    // 0.3.8: multi-keyword grammar (AND by spaces / uppercase OR / -prefix
+    // excludes). Falls back to the old single-keyword `includes` when the
+    // query parses to plain one-word AND, but the code path is unified.
+    const parsedQ = parseSearchQuery(String(query || ""));
+    const hayMatch = (hay: string): boolean =>
+      parsedQ ? matchSearchQuery(hay.toLowerCase(), parsedQ) : hay.toLowerCase().includes(q);
     // 0.2.9: the toolbar × clears the keyword — keep its visibility in sync.
     const clearBtn = this.contentEl.querySelector("button.tlb-search-clear") as HTMLElement | null;
     if (clearBtn) {
@@ -1560,7 +1788,7 @@ class BoardView extends ItemView {
       else clearBtn.addClass("tlb-search-clear-off");
     }
     // 0.1.7: clearing the keyword (typing or the native "x") hides the whole strip.
-    if (!q) {
+    if (!q || !parsedQ) {
       box.addClass("tlb-search-hidden");
       this.searchPage = 0;
       this.searchHits = [];
@@ -1578,7 +1806,7 @@ class BoardView extends ItemView {
       for (const item of list) {
         const name = displayName(item);
         const noteText = (item.link || "").replace(/\[\[|\]\]/g, "");
-        if ((name + " " + noteText).toLowerCase().includes(q)) {
+        if (hayMatch(name + " " + noteText)) {
           hits.push({ kind: "project", label: name || "手工行", detail: noteText || "无关联笔记", projectId: item.id, line: -1, task: null, notePath: "" });
         }
         const pv = await this.previewFor(item);
@@ -1587,8 +1815,8 @@ class BoardView extends ItemView {
           flattenTasks(pv.tasks, "", flat);
           for (const f of flat) {
             const notes = (f.task.notes || []).join(" ");
-            const hay = (f.task.text + " " + notes + " " + pv.file.basename).toLowerCase();
-            if (hay.includes(q)) {
+            const hay = f.task.text + " " + notes + " " + pv.file.basename;
+            if (hayMatch(hay)) {
               const key = (pv.file ? pv.file.path : "link:" + item.link) + "#" + f.task.line + "#" + f.task.text;
               if (seenTasks.has(key)) continue;
               seenTasks.add(key);
@@ -1653,6 +1881,10 @@ class BoardView extends ItemView {
         if (pv) {
           const src = row.createEl("button", { cls: "tlb-op", text: "↗源笔记", title: "打开源笔记并定位该任务行" });
           src.onclick = () => void this.jumpToTask(pv, hit.task as PreviewTask);
+          // 0.3.10: search-result rows get the SAME Ctrl/Cmd+hover note
+          // preview as task rows — hovering a hit that shows「备注：…」pops
+          // the full note popover (double-click there opens the editor).
+          this.bindNoteHover(row, pv, hit.task);
         }
       }
     }
@@ -2246,27 +2478,20 @@ class BoardView extends ItemView {
       new Notice("原项目已被删除");
       return;
     }
-    const changed = this.expandAncestors(ref.projectId);
-    if (changed) await this.plugin.save();
     if (ref.kind === "project") {
+      const changed = this.expandAncestors(ref.projectId);
+      if (changed) await this.plugin.save();
       await this.focusProject(ref.projectId);
       return;
     }
-    this.openPreview(ref.projectId);
-    await this.render();
-    let target = byData(this.contentEl, '.tlb-task-row[data-project="' + ref.projectId + '"]', "line", ref.line);
-    if (!target) {
-      const sameLine = Array.from(this.contentEl.querySelectorAll(".tlb-task-row"))
-        .find((el) => (el as HTMLElement).dataset.line === String(ref.line)) as HTMLElement | undefined;
-      if (sameLine) target = sameLine;
-    }
-    if (target) {
-      target.addClass("tlb-task-flash");
-      if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" });
-      this.flashOff(target);
-    } else {
-      new Notice("已展开原项目；该任务行可能已被移动或删除");
-    }
+    // 0.3.7: routed through focusTask (the 0.2.6/0.2.7 search-jump path).
+    // The old in-place lookup had no reveal mechanism: with「隐藏已完成任务」
+    // on, a completed pinned task never rendered in the task panel, so every
+    // Ctrl+click just announced "可能已被移动或删除". focusTask pins the row
+    // visible for one render (drawPreview reveal), falls back to the pinned
+    // anchor/text when the line drifted, and flashes the owner row as a last
+    // resort — the same behaviour as jumping to a completed search hit.
+    await this.focusTask(ref.projectId, ref.line, ref.anchor || ref.text);
   }
 
   /** 0.1.6: open a preview, applying the one-panel-at-a-time setting. */
@@ -2341,6 +2566,165 @@ class BoardView extends ItemView {
     }
   }
 
+  /** 0.3.8: dismiss the Ctrl+hover note popover immediately. */
+  private hideNotePopover(): void {
+    if (this.notePopTimer !== null) {
+      const w = this.contentEl.ownerDocument.defaultView as Window | null;
+      if (w && typeof w.clearTimeout === "function") w.clearTimeout(this.notePopTimer);
+      this.notePopTimer = null;
+    }
+    if (this.notePop) {
+      this.notePop.remove();
+      this.notePop = null;
+    }
+    this.notePopTask = null;
+    this.notePopHovered = false;
+    this.notePopAnchor = null;
+  }
+
+  /** 0.3.8: hide after a short delay so the pointer can move into the popover. */
+  private scheduleHideNotePopover(): void {
+    if (this.notePopTimer !== null) return;
+    const w = this.contentEl.ownerDocument.defaultView as Window & { setTimeout?: (fn: () => void, ms: number) => number } | null;
+    if (!w || typeof w.setTimeout !== "function") { this.hideNotePopover(); return; }
+    this.notePopTimer = w.setTimeout(() => {
+      this.notePopTimer = null;
+      this.hideNotePopover();
+    }, 120);
+  }
+
+  private cancelHideNotePopover(): void {
+    if (this.notePopTimer !== null) {
+      const w = this.contentEl.ownerDocument.defaultView as Window | null;
+      if (w && typeof w.clearTimeout === "function") w.clearTimeout(this.notePopTimer);
+      this.notePopTimer = null;
+    }
+  }
+
+  /**
+   * 0.3.8:「备注快速预览」— desktop-only. Ctrl/Cmd+hover on a task row pops a
+   * Hover-Editor-style floating panel with the task's note lines; moving the
+   * pointer into the panel keeps it open, double-click there opens the note
+   * straight in EDIT mode. Mobile keeps the ☰ button path.
+   *
+   * 0.4.1 ROOT-CAUSE REWORK. The board pane (.view-content) is a scroll
+   * container in Obsidian (the plugin's own `.tlb-view { overflow-x: auto }`
+   * plus Obsidian's `.workspace-split … .view-content { overflow: auto }`).
+   * The popover used to be an absolutely positioned CHILD of that pane, placed
+   * from getBoundingClientRect() WITHOUT the pane's scroll offset — so as soon
+   * as the board was scrolled, the popover was drawn `scrollTop` pixels above
+   * its row and clipped by the pane (`.workspace-leaf { overflow: hidden;
+   * contain: strict }`). Only the tallest note peeked back into view, which is
+   * exactly what the user saw ("only one task ever shows its note").
+   * The popover now lives in the document body as a position:fixed layer, is
+   * placed in pure viewport coordinates and is clamped inside the window, so
+   * no ancestor's scrolling or clipping can hide it. See harness/run.cjs.
+   */
+  private showNotePopover(line: HTMLElement, pv: PreviewData, task: PreviewTask): void {
+    // 0.4.1: a detached row (repainted or closed view) must not pop — nor close
+    // the popover that is legitimately open.
+    if (!line.isConnected) return;
+    this.hideNotePopover();
+    const notes = task.notes || [];
+    const doc = this.contentEl.ownerDocument;
+    const pop = doc.createElement("div");
+    pop.className = "tlb-note-popover";
+    pop.createDiv({ cls: "tlb-note-pop-head", text: (task.text || "（空清单项）").slice(0, 40) });
+    const body = pop.createDiv({ cls: "tlb-note-pop-body" });
+    // 0.3.9: tasks WITHOUT notes also pop (with a hint) — a silent no-op made
+    // the feature look broken on most rows.
+    if (notes.length) {
+      for (const n of notes) body.createDiv({ cls: "tlb-note-line", text: String(n ?? "") });
+      body.createDiv({ cls: "tlb-hint", text: "双击进入备注编辑" });
+    } else {
+      body.createDiv({ cls: "tlb-hint", text: "（暂无备注）双击可添加" });
+    }
+    pop.ondblclick = (e: MouseEvent) => {
+      e.stopPropagation();
+      this.hideNotePopover();
+      this.openTaskNote(pv, task, true);
+    };
+    // 0.3.10: track whether the pointer is inside the popover — Ctrl release
+    // must NOT close it while the user is reading there.
+    pop.onpointerenter = () => {
+      this.notePopHovered = true;
+      this.cancelHideNotePopover();
+    };
+    pop.onpointerleave = () => {
+      this.notePopHovered = false;
+      this.scheduleHideNotePopover();
+    };
+    this.notePop = pop;
+    this.notePopTask = task;
+    this.notePopAnchor = line;
+    doc.body.appendChild(pop);
+    this.positionNotePopover();
+  }
+
+  /**
+   * 0.4.1: pin the open popover next to its row in VIEWPORT coordinates and
+   * keep it fully inside the window: below the row when it fits, otherwise
+   * above it, otherwise on whichever side has more room. Called when the
+   * popover opens and again on every scroll / resize so it follows its row.
+   */
+  private positionNotePopover(): void {
+    const pop = this.notePop;
+    const anchor = this.notePopAnchor;
+    if (!pop || !anchor) return;
+    // The row was repainted / detached: nothing left to point at.
+    if (!anchor.isConnected) {
+      this.hideNotePopover();
+      return;
+    }
+    const w = this.contentEl.ownerDocument.defaultView as Window | null;
+    const vw = w ? w.innerWidth : 0;
+    const vh = w ? w.innerHeight : 0;
+    const ar = anchor.getBoundingClientRect();
+    // Scrolled out of the board pane entirely: close instead of floating orphaned.
+    // (Zero-sized rects only occur in layout-less test doubles — skip there.)
+    const pr = this.contentEl.getBoundingClientRect();
+    if (ar.height > 0 && pr.height > 0 && (ar.bottom <= pr.top || ar.top >= pr.bottom)) {
+      this.hideNotePopover();
+      return;
+    }
+    const margin = 8;
+    const gap = 4;
+    const pw = pop.offsetWidth || 320;
+    const ph = pop.offsetHeight || 0;
+    // (vw / vh of 0 happens only in layout-less test doubles.)
+    if (vw > 0 && vh > 0) {
+      let left = Math.min(Math.max(ar.left, margin), Math.max(margin, vw - pw - margin));
+      let top = ar.bottom + gap;
+      const fitsBelow = top + ph <= vh - margin;
+      const fitsAbove = ar.top - gap - ph >= margin;
+      if (!fitsBelow && fitsAbove) top = ar.top - gap - ph;
+      else if (!fitsBelow && !fitsAbove) {
+        // Neither side fits: cover the row but stay on screen (the pointer can
+        // still move into the popover; a clipped popover is the bug being fixed).
+        top = ar.top - ph / 2 >= margin ? Math.max(margin, ar.top - ph / 2) : margin;
+      }
+      top = Math.max(margin, Math.min(top, Math.max(margin, vh - ph - margin)));
+      pop.style.left = Math.round(left) + "px";
+      pop.style.top = Math.round(top) + "px";
+    } else {
+      pop.style.left = "0px";
+      pop.style.top = "0px";
+    }
+  }
+
+  /**
+   * 0.3.8:「备注快速预览」— desktop-only Ctrl/Cmd+hover note popover wiring,
+   * shared by task rows AND (0.3.10) search-result rows.
+   * 0.4.1: this only REGISTERS the row (attribute + WeakMap). The actual
+   * pointer handling is delegated to window listeners registered in onOpen
+   * (see onNotePointer), so it cannot be lost or overwritten per row.
+   */
+  private bindNoteHover(el: HTMLElement, pv: PreviewData, task: PreviewTask): void {
+    if (!Platform.isDesktop || !getNoteHoverPreview(this.plugin.settings)) return;
+    el.dataset.tlbNoteRow = "1";
+    this.noteRows.set(el, { pv, task });
+  }
+
   /** Replace a task's text span with an editor (click-to-edit + new-line auto-edit). */
   private beginEdit(text: HTMLElement, pv: PreviewData, t: PreviewTask): void {
     const input = this.contentEl.ownerDocument.createElement("input");
@@ -2372,13 +2756,14 @@ class BoardView extends ItemView {
   }
 
   /** 0.2.4: open the gogoga note detail window for a task. */
-  private openTaskNote(pv: PreviewData, task: PreviewTask): void {
+  private openTaskNote(pv: PreviewData, task: PreviewTask, startInEdit = false): void {
     if (!pv.file) {
       new Notice("该任务没有关联笔记，无法编辑备注");
       return;
     }
     new TaskNoteModal(
       this.app,
+      this.plugin,
       task.text || "（空清单项）",
       task.notes.slice(),
       async (lines: string[]) => {
@@ -2396,7 +2781,8 @@ class BoardView extends ItemView {
         task.notes = lines.slice();
         clearDocCache(pv.file.path);
         await this.plugin.refreshViews();
-      }
+      },
+      startInEdit
     ).open();
   }
 
@@ -2738,11 +3124,22 @@ class BoardView extends ItemView {
         // row stays clickable and editable (the reported empty-item bug).
         text.createSpan({ cls: "tlb-task-empty-ph", text: "（空清单项，点击填写）" });
       }
-      text.title = "点击编辑；Ctrl/Cmd+Enter 跳到源笔记该行";
+      text.title = "点击编辑；Ctrl/Cmd+点击跳到源笔记该行（0.3.8）";
       text.onclick = (e: MouseEvent) => {
         e.stopPropagation();
+        // 0.3.8: Ctrl/Cmd+click on the task TEXT jumps to the source note
+        // line (same as the ↗ button) instead of starting the inline edit.
+        // Plain click keeps editing. Touch devices have no Ctrl — they keep
+        // using the ↗ button, so no platform check is needed here.
+        if (e.ctrlKey || e.metaKey) {
+          void this.jumpToTask(opv, t);
+          return;
+        }
         this.beginEdit(text, opv, t);
       };
+      // 0.3.8:「备注快速预览」— desktop Ctrl/Cmd+hover pops the note popover
+      // (wiring shared with search-result rows since 0.3.10).
+      this.bindNoteHover(line, opv, t);
       if (autoEdit) this.beginEdit(text, opv, t);
       // Right-click (long-press on touch) inserts a new checkbox in the
       // source note, either at the same level or one level deeper.
@@ -3451,6 +3848,30 @@ class TaskListSettingTab extends PluginSettingTab {
         t.setValue(getLinkNoteTask(this.plugin.settings));
         t.onChange(async (v) => {
           this.plugin.settings.linkNoteTask = v;
+          await this.plugin.save();
+          await this.plugin.refreshViews();
+        });
+        return t;
+      });
+    new Setting(containerEl)
+      .setName("备注快速预览")
+      .setDesc("桌面端专用（0.3.8）：按住 Ctrl（或 Cmd）并把鼠标悬停在任务行上，弹出悬浮小窗显示该任务的备注内容；鼠标移入悬浮窗后双击即进入备注编辑状态。移动端不支持此操作，仍通过任务行的 ☰ 按钮预览/编辑备注。")
+      .addToggle((t) => {
+        t.setValue(getNoteHoverPreview(this.plugin.settings));
+        t.onChange(async (v) => {
+          this.plugin.settings.noteHoverPreview = v;
+          await this.plugin.save();
+          await this.plugin.refreshViews();
+        });
+        return t;
+      });
+    new Setting(containerEl)
+      .setName("顶部按钮图标显示")
+      .setDesc("开启后（0.3.8），看板顶部工具栏的「添加项目 / 刷新 / 设置 / 折叠全部 / 关联」按钮只显示图标不显示文字（悬停查看提示，「关联」开关用图标状态区分开/关），在手机等窄屏上节省显示空间。")
+      .addToggle((t) => {
+        t.setValue(getToolbarIconOnly(this.plugin.settings));
+        t.onChange(async (v) => {
+          this.plugin.settings.toolbarIconOnly = v;
           await this.plugin.save();
           await this.plugin.refreshViews();
         });
