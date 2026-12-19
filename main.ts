@@ -18,11 +18,14 @@ import {
   PluginSettingTab,
   Setting,
   TFile,
+  TFolder,
   WorkspaceLeaf,
   setIcon,
 } from "obsidian";
 import {
   DoneNode,
+  ExportSection,
+  ExportTaskRow,
   Outline,
   TaskItem,
   applyNoteLines,
@@ -31,6 +34,7 @@ import {
   countTasks,
   headingName,
   headingTree,
+  isWholeTaskList,
   matchNoteLineByText,
   nearestTaskLine,
   noteFallbackPrefix,
@@ -39,9 +43,11 @@ import {
   parseOutline,
   refreshAncestors,
   resolveRange,
+  serializeExportNote,
   taskHeadingTree,
   tasksInBlock,
   tasksInRange,
+  toExportRows,
 } from "./core";
 import {
   BoardSettings,
@@ -695,15 +701,28 @@ interface FlatTask {
  * note, an internal heading, or a block id. The chosen link is handed back to
  * the project modal's "关联笔记" field.
  */
-class NotePickerModal extends Modal {
+/** 0.4.4: a board project/task hit offered inside the link picker. */
+export interface BoardLinkHit {
+  label: string;
+  detail: string;
+  /** obsidian://tlp-jump URI that lands on the board row. */
+  link: string;
+  /** Display text for the ref row. */
+  text: string;
+}
+
+// 0.4.4: exported so the plugin-layer regression can drive it directly.
+export class NotePickerModal extends Modal {
   private query = "";
   private listEl: HTMLElement | null = null;
   private detailEl: HTMLElement | null = null;
 
   constructor(
     app: App,
-    private onPick: (link: string, file: TFile) => void,
-    private plain = false
+    private onPick: (link: string, file: TFile | null, text?: string) => void,
+    private plain = false,
+    /** 0.4.4: optional board-wide project/task search (需求 4). */
+    private boardSearch?: (q: string) => Promise<BoardLinkHit[]>
   ) {
     super(app);
   }
@@ -714,7 +733,7 @@ class NotePickerModal extends Modal {
     contentEl.createEl("h2", { text: "选择库内笔记" });
     contentEl.createDiv({
       cls: "tlb-hint",
-      text: "输入 [[笔记名 或直接输入关键词搜索；选中笔记后可继续选内部标题或块 ID。",
+      text: "输入 [[笔记名、完整 [[笔记#标题]] / [[笔记#^块ID]]，或直接输入关键词（同时搜索看板项目/任务）。",
     });
     const row = contentEl.createDiv({ cls: "tlb-form-row" });
     const input = row.createEl("input", { type: "text", placeholder: "[[笔记名 或 关键词" });
@@ -728,11 +747,57 @@ class NotePickerModal extends Modal {
     void this.search();
   }
 
+  /** Exact-ish note lookup: basename equality first, then path contains. */
+  private findNote(name: string): TFile | null {
+    const want = name.toLowerCase();
+    const all = this.app.vault.getMarkdownFiles();
+    return (
+      all.find((f) => f.basename === name) ||
+      all.find((f) => f.basename.toLowerCase() === want) ||
+      all.find((f) => f.path.toLowerCase() === want || f.path.toLowerCase() === want + ".md") ||
+      all.find((f) => f.path.toLowerCase().endsWith("/" + want + ".md")) ||
+      null
+    );
+  }
+
   private async search(): Promise<void> {
     if (!this.listEl) return;
     this.listEl.empty();
     if (this.detailEl) this.detailEl.empty();
-    const q = this.query.trim().replace(/^\[\[/, "").replace(/\]\]$/, "").toLowerCase();
+    const raw = this.query.trim();
+
+    // 0.4.4 (需求 3): a FULL [[note]] / [[note#heading]] / [[note#^block]]
+    // pasted from a note must resolve directly instead of being treated as a
+    // keyword (which used to announce「没有匹配的笔记」for any nested target).
+    const full = /^\[\[([^\[\]#|]+)(?:#([^\[\]#|]+))?\]\]?$/.exec(raw);
+    if (full) {
+      const name = full[1].trim();
+      const target = full[2] ? full[2].trim() : "";
+      const file = this.findNote(name);
+      if (!file) {
+        this.listEl.createDiv({ cls: "tlb-hint", text: "未找到笔记「" + name + "」，以下是名称相近的笔记：" });
+        const q = name.toLowerCase();
+        const near = this.app.vault.getMarkdownFiles()
+          .filter((f) => f.basename.toLowerCase().includes(q) || f.path.toLowerCase().includes(q))
+          .slice(0, 40);
+        if (!near.length) {
+          this.listEl.createDiv({ cls: "tlb-hint", text: "没有匹配的笔记。" });
+          return;
+        }
+        for (const f of near) {
+          const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: f.basename });
+          b.title = f.path;
+          b.onclick = () => void this.showDetail(f);
+        }
+        return;
+      }
+      this.listEl.createDiv({ cls: "tlb-hint", text: "已定位笔记：" + file.path });
+      await this.showDetail(file, target);
+      return;
+    }
+
+    // 0.4.4 (需求 4): plain keywords ALSO search the whole board.
+    const q = raw.replace(/^\[\[/, "").replace(/\]\]$/, "").toLowerCase();
     const all = this.app.vault.getMarkdownFiles();
     const hits = (q
       ? all.filter((f) => f.basename.toLowerCase().includes(q) || f.path.toLowerCase().includes(q))
@@ -740,16 +805,37 @@ class NotePickerModal extends Modal {
     ).slice(0, 40);
     if (!hits.length) {
       this.listEl.createDiv({ cls: "tlb-hint", text: "没有匹配的笔记。" });
-      return;
+    } else {
+      const head = this.listEl.createDiv({ cls: "tlb-hint", text: "库内笔记" });
+      head.style.marginTop = "0";
+      for (const f of hits) {
+        const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: f.basename });
+        b.title = f.path;
+        b.onclick = () => void this.showDetail(f);
+      }
     }
-    for (const f of hits) {
-      const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: f.basename });
-      b.title = f.path;
-      b.onclick = () => void this.showDetail(f);
+    if (this.boardSearch && q) {
+      let board: BoardLinkHit[] = [];
+      try {
+        board = await this.boardSearch(raw);
+      } catch (_e) {
+        board = [];
+      }
+      if (board.length) {
+        this.listEl.createDiv({ cls: "tlb-hint", text: "看板项目/任务（点击挂为跳转链接）" });
+        for (const h of board) {
+          const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: (h.link.indexOf("line=") >= 0 ? "☑ " : "◈ ") + h.label });
+          b.title = h.detail;
+          b.onclick = () => {
+            this.onPick(h.link, null, h.text);
+            this.close();
+          };
+        }
+      }
     }
   }
 
-  private async showDetail(file: TFile): Promise<void> {
+  private async showDetail(file: TFile, wantTarget = ""): Promise<void> {
     if (!this.detailEl) return;
     this.detailEl.empty();
     this.detailEl.createEl("h3", { text: file.basename });
@@ -761,8 +847,48 @@ class NotePickerModal extends Modal {
         this.close();
       };
     };
+    // 0.4.4 (需求 3): when the input carried [[note#target]], offer that exact
+    // link first — validated against the file's real headings / block ids.
+    if (wantTarget) {
+      let text = "";
+      try {
+        text = await this.app.vault.cachedRead(file);
+      } catch (_e) {
+        /* cached read unavailable */
+      }
+      const heads: string[] = [];
+      const blocks: string[] = [];
+      for (const l of text.split(/\r?\n/)) {
+        const hm = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/.exec(l);
+        if (hm) {
+          const hname = headingName(hm[1]);
+          if (hname && heads.indexOf(hname) < 0) heads.push(hname);
+        }
+        const bm = /\s\^([A-Za-z0-9_-]+)\s*$/.exec(l);
+        if (bm && blocks.indexOf(bm[1]) < 0) blocks.push(bm[1]);
+      }
+      const isBlock = wantTarget.charAt(0) === "^";
+      const blockId = isBlock ? wantTarget.slice(1) : "";
+      const valid = isBlock ? blocks.indexOf(blockId) >= 0 : heads.indexOf(wantTarget) >= 0;
+      const box = this.detailEl as HTMLElement;
+      const direct = box.createEl("button", {
+        cls: "tlb-picker-item tlb-picker-direct",
+        text: valid ? "添加 [[" + file.basename + "#" + wantTarget + "]]" : "未找到该" + (isBlock ? "块 ID" : "标题") + "：" + wantTarget,
+      });
+      if (valid) {
+        direct.title = "添加为关联行";
+        direct.onclick = () => {
+          this.onPick("[[" + file.basename + "#" + wantTarget + "]]", file);
+          this.close();
+        };
+      } else {
+        direct.disabled = true;
+        direct.title = "在 " + file.basename + " 中没有这个" + (isBlock ? "块 ID" : "标题") + "，可从下方列表另选。";
+      }
+    }
     add("整篇笔记", this.plain ? file.basename : "[[" + file.basename + "]]", file);
     if (this.plain) return; // the sync-note field needs the note only, not headings / blocks
+    if (wantTarget) return; // the direct-add button + full picker below is enough
     let text = "";
     try {
       text = await this.app.vault.cachedRead(file);
@@ -783,6 +909,83 @@ class NotePickerModal extends Modal {
     }
     for (const h of heads.slice(0, 80)) add("# " + h, "[[" + file.basename + "#" + h + "]]", file);
     for (const id of blocks.slice(0, 40)) add("^" + id, "[[" + file.basename + "#^" + id + "]]", file);
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
+// ------------------------------------------------------------------ //
+// 0.4.3 — export target picker: search an existing note by keyword, or
+// create a new note from the typed name (like Obsidian's note composer).
+// ------------------------------------------------------------------ //
+class ExportTargetModal extends Modal {
+  private query = "";
+  private listEl: HTMLElement | null = null;
+  private input: HTMLInputElement | null = null;
+
+  constructor(
+    app: App,
+    private titleText: string,
+    private onPick: (file: TFile | null, name: string) => void
+  ) {
+    super(app);
+  }
+
+  onOpen(): void {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: this.titleText });
+    contentEl.createDiv({
+      cls: "tlb-hint",
+      text: "输入关键词匹配现有笔记，或直接输入新笔记名（可含 子文件夹/名称）新建。回车选中第一项。",
+    });
+    const row = contentEl.createDiv({ cls: "tlb-form-row" });
+    this.input = row.createEl("input", { type: "text", placeholder: "笔记名或关键词" });
+    this.input.oninput = () => {
+      this.query = this.input ? this.input.value : "";
+      this.search();
+    };
+    this.input.onkeydown = (ev: KeyboardEvent) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        const first = this.listEl ? (this.listEl.querySelector("button.tlb-picker-item") as HTMLButtonElement | null) : null;
+        if (first) first.click();
+      }
+    };
+    this.listEl = contentEl.createDiv({ cls: "tlb-picker-list" });
+    this.search();
+  }
+
+  private search(): void {
+    if (!this.listEl) return;
+    this.listEl.empty();
+    const raw = this.query.trim().replace(/^\[\[/, "").replace(/\]\]$/, "");
+    // Exact-name hit: appending to that note becomes the first entry.
+    const exact = raw
+      ? this.app.vault.getMarkdownFiles().find((f) => f.basename === raw || f.path === raw || f.path === raw + ".md")
+      : null;
+    if (exact) {
+      const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: "追加到「" + exact.basename + "」" });
+      b.title = exact.path;
+      b.onclick = () => { this.onPick(exact, exact.basename); this.close(); };
+    } else if (raw) {
+      const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: "＋ 新建笔记「" + raw + "」" });
+      b.onclick = () => { this.onPick(null, raw); this.close(); };
+    }
+    const q = raw.toLowerCase();
+    const all = this.app.vault.getMarkdownFiles();
+    const hits = (q ? all.filter((f) => f.basename.toLowerCase().includes(q) || f.path.toLowerCase().includes(q)) : all).slice(0, 30);
+    for (const f of hits) {
+      if (exact && f.path === exact.path) continue;
+      const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: f.basename });
+      b.title = f.path;
+      b.onclick = () => { this.onPick(f, f.basename); this.close(); };
+    }
+    if (!exact && !raw && !hits.length) {
+      this.listEl.createDiv({ cls: "tlb-hint", text: "输入笔记名或关键词。" });
+    }
   }
 
   onClose(): void {
@@ -1297,6 +1500,20 @@ class BoardView extends ItemView {
 
   /** Jump to an EXISTING note (never create a same-named one). */
   private async jumpTo(link: string): Promise<void> {
+    // 0.4.4 (需求 1/2): board-jump URIs land on the board row itself —
+    // clicking a ref row that holds 复制当前项目/任务链接 output behaves like
+    // the pinned summary's jump button.
+    if (String(link).indexOf("obsidian://tlp-jump?") === 0) {
+      try {
+        const u = new URL(String(link));
+        const pid = u.searchParams.get("project") || "";
+        const lineN = Number(u.searchParams.get("line") ?? "-1");
+        await this.focusFromLink(pid, Number.isFinite(lineN) ? lineN : -1, u.searchParams.get("name") || "");
+      } catch (_e) {
+        new Notice("看板跳转链接无法解析：" + link);
+      }
+      return;
+    }
     const sub = parseLink(link);
     if (!sub || !sub.path) return;
     const file = fileFor(this.app, sub.path, "");
@@ -1304,11 +1521,8 @@ class BoardView extends ItemView {
       new Notice("找不到已存在的笔记：" + sub.path);
       return;
     }
-    // 0.2.1: remember the destination so 返回前一位置 can come back here.
-    this.pushNav({
-      link: file.path,
-      label: sub.heading ? sub.heading : sub.block ? "^" + sub.block : file.basename,
-    });
+    // 0.4.6 (需求 3): jumps OUT of the board (opening a note) are no longer
+    // recorded — 返回前一位置 only walks the in-board jump stack.
     const leaf = this.app.workspace.getLeaf(true);
     try {
       const state: Record<string, unknown> = {};
@@ -1535,6 +1749,9 @@ class BoardView extends ItemView {
           const menu = new Menu(this.app);
           menu.addItem((mi) => mi.setTitle("存档该项目").setIcon("archive")
             .onClick(() => void this.archiveProject(item.id)));
+          // 0.4.3: export this project subtree into a note (block-id links).
+          menu.addItem((mi) => mi.setTitle("项目导出到笔记…").setIcon("file-output")
+            .onClick(() => void this.exportProject(item)));
           const isPinnedProject = isProjectPinned(this.plugin.settings, item.id);
           menu.addItem((mi) => mi.setTitle(isPinnedProject ? "取消置顶（移出汇总）" : "置顶该子项目到汇总")
             .setIcon(isPinnedProject ? "x" : "pin")
@@ -1547,7 +1764,10 @@ class BoardView extends ItemView {
           menu.addItem((mi) => mi.setTitle("折叠全部项目和任务").setIcon("chevrons-down-up")
             .onClick(() => void this.plugin.toggleAllPanels()));
           // 0.2.1: attach a link row / copy this row's wikilink / go back.
-          this.addRefMenuItems(menu, item.id, item.link || null, "项目");
+          // 0.4.4 (需求 1): copy now yields a board-jump link like the pinned
+          // summary — clicking it (from a note or a ref row) lands on the row.
+          const copyName = displayName(item) || "项目";
+          this.addRefMenuItems(menu, item.id, { link: this.boardUri(item.id, -1, copyName), text: copyName }, "项目");
           menu.showAtMouseEvent(e);
         };
 
@@ -1794,6 +2014,28 @@ class BoardView extends ItemView {
       this.searchHits = [];
       return;
     }
+    this.searchHits = await this.collectSearchHits(query);
+    if (!this.searchHits.length) {
+      box.removeClass("tlb-search-hidden");
+      box.createDiv({ cls: "tlb-hint", text: "没有匹配项：" + query });
+      return;
+    }
+    this.renderSearchPage(box, query);
+  }
+
+  /**
+   * 0.4.4: hit collection shared by the toolbar search (runSearch) and the
+   * link picker's board section (boardLinkHits, 需求 4). Matches project
+   * names, linked notes, task text and note lines — de-duplicated as before.
+   */
+  private async collectSearchHits(query: string): Promise<Array<{
+    kind: "project" | "task"; label: string; detail: string;
+    projectId: string; line: number; task: PreviewTask | null; notePath: string;
+  }>> {
+    const parsedQ = parseSearchQuery(String(query || ""));
+    const q = String(query || "").trim().toLowerCase();
+    const hayMatch = (hay: string): boolean =>
+      parsedQ ? matchSearchQuery(hay.toLowerCase(), parsedQ) : hay.toLowerCase().includes(q);
     const hits: Array<{
       kind: "project" | "task"; label: string; detail: string;
       projectId: string; line: number; task: PreviewTask | null; notePath: string;
@@ -1838,13 +2080,7 @@ class BoardView extends ItemView {
       }
     };
     await walk(this.plugin.settings.projects);
-    this.searchHits = hits;
-    if (!hits.length) {
-      box.removeClass("tlb-search-hidden");
-      box.createDiv({ cls: "tlb-hint", text: "没有匹配项：" + query });
-      return;
-    }
-    this.renderSearchPage(box, query);
+    return hits;
   }
 
   /** 0.1.7: paint one page (5 hits) plus pager. Does not re-render the board. */
@@ -1872,8 +2108,10 @@ class BoardView extends ItemView {
       const btn = row.createEl("button", { cls: "tlb-search-jump", text: (hit.kind === "project" ? "◈ " : "☑ ") + hit.label });
       btn.title = "点击定位到看板位置：" + hit.detail;
       btn.onclick = () => {
-        if (hit.kind === "project") void this.focusProject(hit.projectId);
-        else void this.focusSearchHit(hit);
+        // 0.4.7: the jump's "previous position" is the SEARCH VIEW itself
+        // (query + page), not the last landing row — so 返回前一位置 restores
+        // the result strip even when the target row equals lastFocus.
+        void this.focusSearchHitFromResults(hit);
       };
       row.createSpan({ cls: "tlb-hint", text: hit.detail });
       if (hit.kind === "task" && hit.task) {
@@ -1901,12 +2139,56 @@ class BoardView extends ItemView {
    */
   private async focusSearchHit(hit: { projectId: string; line: number; task: PreviewTask | null; notePath: string }): Promise<void> {
     const text = hit.task ? hit.task.text : "";
+    // revealNoteLine(true) = the row was revealed IN the board (0.2.5/0.2.7).
     if (hit.notePath && (await this.revealNoteLine(hit.notePath, hit.line, text))) return;
     await this.focusTask(hit.projectId, hit.line, text);
   }
 
+  /**
+   * 0.4.7: a jump STARTED from the search-result strip. Its origin is the
+   * search view (keyword + page) — pushed onto the back-stack as a search
+   * entry so 返回前一位置 re-opens the result strip, exactly "从哪里跳转过来
+   * 的，就跳回哪里". The automatic lastFocus push is held for this jump, so
+   * the stack keeps exactly one entry per search jump. Both landing paths
+   * (revealNoteLine / focusTask) stay in the board, so the entry always pays
+   * off; the「↗源笔记」button leaves the board and never reaches here.
+   */
+  private async focusSearchHitFromResults(hit: {
+    kind: "project" | "task"; projectId: string; line: number;
+    task: PreviewTask | null; notePath: string;
+  }): Promise<void> {
+    const q = String(this.searchText || "").trim();
+    if (!q) {
+      if (hit.kind === "project") await this.focusProject(hit.projectId);
+      else await this.focusSearchHit(hit);
+      return;
+    }
+    this.pushSearchNav(q, this.searchPage);
+    this.navPushHold = true;
+    try {
+      if (hit.kind === "project") await this.focusProject(hit.projectId);
+      else await this.focusSearchHit(hit);
+    } finally {
+      this.navPushHold = false;
+    }
+  }
+
+  /** 0.4.7: record the current search view (keyword + page) on the back-stack. */
+  private pushSearchNav(query: string, page: number): void {
+    const h = this.plugin.navHistory;
+    const last = h[h.length - 1];
+    if (last && last.kind === "search" && last.query === query && last.page === page) return;
+    h.push({ kind: "search", query, page });
+    if (h.length > 50) h.splice(0, h.length - 50);
+  }
+
   /** Expand ancestors and scroll to a project row without losing the search box. */
   private async focusProject(id: string): Promise<void> {
+    // 0.4.6: the previous landing becomes the "previous position" for this
+    // jump (skipped when re-focusing the same row or during a ref jump whose
+    // anchor was already pushed).
+    const from = this.lastFocus;
+    if (from && !this.navPushHold && !(from.projectId === id && from.line === -1)) this.pushBoardNav(from);
     const changed = this.expandAncestors(id);
     if (changed) await this.plugin.save();
     await this.render();
@@ -1915,6 +2197,9 @@ class BoardView extends ItemView {
     target.addClass("tlb-task-flash");
     if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" });
     this.flashOff(target);
+    // 0.4.6: remember the landing row for the back-stack.
+    const it = findItem(this.plugin.settings, id);
+    this.lastFocus = { projectId: id, line: -1, name: it ? displayName(it) : "" };
   }
 
   /**
@@ -1924,6 +2209,9 @@ class BoardView extends ItemView {
    * to matching by task text when the line has drifted after edits.
    */
   private async focusTask(id: string, line: number, text?: string): Promise<void> {
+    // 0.4.6: push the previous landing (see focusProject).
+    const from = this.lastFocus;
+    if (from && !this.navPushHold && !(from.projectId === id && from.line === line)) this.pushBoardNav(from);
     let changed = this.expandAncestors(id);
     // 0.2.5: openPreview only flips the task panel; a COLLAPSED owner project
     // would keep its whole subtree off-screen. Open it before rendering.
@@ -1962,12 +2250,17 @@ class BoardView extends ItemView {
         if (typeof projRow.scrollIntoView === "function") projRow.scrollIntoView({ block: "center" });
         this.flashOff(projRow);
       }
+      // 0.4.6: land on the project row → its position is the back-stack's
+      // landing row too.
+      this.lastFocus = { projectId: id, line: -1, name: String(text || "") };
       new Notice("已展开项目；该任务行可能已被移动或删除");
       return;
     }
     target.addClass("tlb-task-flash");
     if (typeof target.scrollIntoView === "function") target.scrollIntoView({ block: "center" });
     this.flashOff(target);
+    // 0.4.6: remember the landing row for the back-stack.
+    this.lastFocus = { projectId: id, line, name: String(text || "") };
   }
 
   /**
@@ -2011,6 +2304,10 @@ class BoardView extends ItemView {
     const wanted = path ? fileFor(this.app, path, "") : null;
     // A concrete path that cannot be resolved must not match every project.
     if (path && !wanted) return false;
+    // 0.4.2: stale preview/doc caches make every cached task line wrong the
+    // moment the note changed and the debounced render hasn't run yet —
+    // resolve against the note as it is NOW (cheap: one cachedRead+parse).
+    if (wanted) this.invalidatePreviewsForNote(wanted.path);
     type RevealHit = { id: string; line: number; score: number; depth: number };
     let best: RevealHit | null = null;
     // 0.2.5: rank ALL candidate tasks across projects: exact task line wins,
@@ -2030,6 +2327,14 @@ class BoardView extends ItemView {
         const score = t.line === at ? 0
           : t.noteLines.indexOf(at) >= 0 ? 1
           : 2 + Math.abs(t.line - at);
+        // 0.4.2: the distance fallback must not send a click across the whole
+        // note when cached line numbers are stale — that was the「乱关联」
+        // root cause on the note→board direction. Near misses keep the 0.2.5
+        // behaviour (a heading/note line reveals the task right below it,
+        // within 15 lines); far misses require the clicked text to actually
+        // match the task text, otherwise the candidate is skipped.
+        if (score >= 2 && text && Math.abs(t.line - at) > 15
+          && bestTextMatch([t.text], text) === null) continue;
         const cur = best;
         if (!cur || score < cur.score || (score === cur.score && specific && depth > cur.depth)) {
           best = { id: item.id, line: t.line, score, depth };
@@ -2058,27 +2363,35 @@ class BoardView extends ItemView {
    * find the task whose TEXT best matches the clicked markdown text, then
    * reveal it with the real owner id (so aggregate panels don't lose it).
    */
-  async revealNoteText(clicked: string): Promise<boolean> {
+  async revealNoteText(clicked: string, path?: string): Promise<boolean> {
     if (!clicked || !String(clicked).trim()) return false;
+    // 0.4.2: the clicked text belongs to a specific note — same-note tasks
+    // must win even when a DIFFERENT note's task text matches slightly
+    // better (that cross-note steal was the remaining 乱关联 source).
+    const wanted = path ? fileFor(this.app, path, "") : null;
+    // 0.4.2: text matching uses cached task lines/rows too — refresh first.
+    if (wanted) this.invalidatePreviewsForNote(wanted.path);
     type Hit = { id: string; line: number; text: string; score: number };
     let best: Hit | null = null;
-    const consider = (item: ProjectItem, tasks: PreviewTask[]): void => {
+    const consider = (item: ProjectItem, tasks: PreviewTask[], foreign: boolean): void => {
       const texts = tasks.map((t) => t.text);
       const idx = bestTextMatch(texts, clicked);
       if (idx !== null && idx >= 0 && idx < tasks.length) {
         const t = tasks[idx];
         // Exact/normalized text match scores 0; prefer shortest text (avoid a
-        // parent whose text merely contains the clicked child text).
-        const score = Math.abs(t.text.length - String(clicked).length);
+        // parent whose text merely contains the clicked child text). Tasks
+        // from another note only ever act as a last-resort fallback.
+        const score = Math.abs(t.text.length - String(clicked).length) + (foreign ? 5000 : 0);
         const cur = best;
         if (!cur || score < cur.score) best = { id: item.id, line: t.line, text: t.text, score };
       }
-      for (const t of tasks) consider(item, t.children || []);
+      for (const t of tasks) consider(item, t.children || [], foreign);
     };
     const walk = async (list: ProjectItem[]): Promise<void> => {
       for (const item of list) {
         const pv = await this.previewFor(item);
-        consider(item, pv.tasks);
+        const foreign = !!(wanted && pv.file && pv.file.path !== wanted.path);
+        consider(item, pv.tasks, foreign);
         await walk(item.children || []);
       }
     };
@@ -2146,34 +2459,72 @@ class BoardView extends ItemView {
   // ---------------------- 0.2.1 helpers ---------------------- //
 
   /** Remember the last jump target so 右键 → 返回前一位置 can undo it. */
-  private pushNav(entry: { link: string; line?: number; label: string }): void {
+  /**
+   * 0.4.6 (需求 2/3): in-board back-stack. 返回前一位置 now walks ONLY
+   * board-internal jumps (search hits, ref rows, pinned summary, tlp-jump
+   * links); opening a note leaves the board and is never recorded.
+   */
+  private pushBoardNav(pos: { projectId: string; line: number; name: string } | null): void {
+    if (!pos || !pos.projectId) return;
     const h = this.plugin.navHistory;
-    h.push(entry);
+    const last = h[h.length - 1];
+    if (last && last.projectId === pos.projectId && last.line === pos.line) return;
+    h.push({ kind: "board", projectId: pos.projectId, line: pos.line, name: pos.name || "" });
     if (h.length > 50) h.splice(0, h.length - 50);
   }
 
-  /** Right-click → 返回前一位置: reopen the most recent jump target. */
+  /** 0.4.6: the board row a ref anchor ("<pid>" / "<pid>:<line>") lives at. */
+  private boardPosFromAnchor(anchor: string): { projectId: string; line: number; name: string } | null {
+    const i = String(anchor).indexOf(":");
+    const pid = i >= 0 ? anchor.slice(0, i) : anchor;
+    const lineN = i >= 0 ? Number(anchor.slice(i + 1)) : -1;
+    const item = findItem(this.plugin.settings, pid);
+    if (!item) return null;
+    return { projectId: pid, line: Number.isFinite(lineN) ? lineN : -1, name: displayName(item) };
+  }
+
+  /** 0.4.6 (需求 2): jump a ref row, remembering the ref's own location as
+   * the previous position (the place where the association was added). The
+   * automatic lastFocus push is held so the stack keeps one entry per jump. */
+  private async jumpRefFrom(ref: RefLink): Promise<void> {
+    if (String(ref.link).indexOf("obsidian://tlp-jump?") === 0) {
+      this.pushBoardNav(this.boardPosFromAnchor(ref.anchor));
+      this.navPushHold = true;
+      try {
+        await this.jumpTo(ref.link);
+      } finally {
+        this.navPushHold = false;
+      }
+      return;
+    }
+    void this.jumpTo(ref.link);
+  }
+
+  /** Right-click → 返回前一位置: walk back the in-board jump stack (0.4.6).
+   * 0.4.7: search entries restore the result strip itself. As with board
+   * entries, the departed row is re-pushed so 返回 again walks forward. */
   private async goBack(): Promise<void> {
     const entry = this.plugin.navHistory.pop();
     if (!entry) {
       new Notice("没有可返回的前一位置");
       return;
     }
-    if (typeof entry.line === "number" && entry.line >= 0) {
-      const file = fileFor(this.app, entry.link, "");
-      if (!file) {
-        new Notice("找不到已存在的笔记：" + entry.link);
-        return;
-      }
-      const leaf = this.app.workspace.getLeaf(true);
-      try {
-        await leaf.openFile(file, { eState: { line: entry.line } });
-      } catch (_e) {
-        await leaf.openFile(file);
-      }
-    } else {
-      await this.jumpTo(entry.link);
+    if (entry.kind === "search") {
+      // 0.4.7: restore the search view — the keyword box and the result strip
+      // come back on top of the board, same page when possible. The departed
+      // row (lastFocus) becomes the forward entry, matching board entries.
+      if (this.lastFocus) this.pushBoardNav(this.lastFocus);
+      this.searchText = entry.query;
+      this.searchPage = Math.max(0, entry.page || 0);
+      await this.render();
+      return;
     }
+    if (entry.kind === "board") {
+      await this.focusFromLink(entry.projectId, entry.line, entry.name);
+      return;
+    }
+    // legacy note-shaped entry: no longer produced, skip defensively.
+    await this.goBack();
   }
 
   /** Clipboard write with an execCommand fallback (and a Notice either way). */
@@ -2215,30 +2566,254 @@ class BoardView extends ItemView {
     return "[[" + pv.file.basename + "]]";
   }
 
-  /** Right-click → 关联任务或项目: pick any note/heading/block as a link row. */
-  private attachRef(anchor: string): void {
-    new NotePickerModal(this.app, (link) => {
-      if (!addRefLink(this.plugin.settings, anchor, link, "")) return;
-      void this.plugin.save().then(() => this.render());
+  // ---------------------------------------------------------------- //
+  // 0.4.3 — export the hovered project / task into a plain md note.
+  // Headings carry the project / subproject chain (wikilink headings when
+  // the project has a linked note); tasks are introduced as unordered
+  // outline rows of [[note#^blockId]] links (never copied verbatim), so
+  // deleting the board project later still leaves a usable task table.
+  // ---------------------------------------------------------------- //
+
+  /** Build one export row: block-id link when possible, alias fallback. */
+  private exportRowOf(pv: PreviewData, t: PreviewTask): ExportTaskRow {
+    const blockM = /\s\^([A-Za-z0-9_-]+)\s*$/.exec(String(t.raw || ""));
+    let link = "";
+    if (blockM && pv.file) {
+      link = "[[" + pv.file.basename + "#^" + blockM[1] + "]]";
+    } else {
+      const tl = this.taskLink(pv, t);
+      const alias = String(t.text || "").trim();
+      if (tl) link = alias ? tl.replace(/\]\]$/, "|" + alias + "]]") : tl;
+    }
+    return { link, text: t.text, notes: t.notes.slice(), children: [] };
+  }
+
+  /**
+   * Recursively collect export sections for a project subtree.
+   * Returns the section plus the source task lines its subtree claimed, so
+   * ancestors do not re-list tasks that belong to a subproject group.
+   */
+  private async collectExportSection(
+    item: ProjectItem,
+    level: number
+  ): Promise<{ section: ExportSection; lines: Set<number> }> {
+    const pv = await this.previewFor(item);
+    const sub = parseLink(item.link || "");
+    const childResults: { section: ExportSection; lines: Set<number> }[] = [];
+    for (const c of item.children || []) {
+      childResults.push(await this.collectExportSection(c, level + 1));
+    }
+    const collectLines = (rows: PreviewTask[], out: Set<number>): void => {
+      for (const t of rows) {
+        out.add(t.line);
+        collectLines(t.children, out);
+      }
+    };
+    const ownLines = new Set<number>();
+    collectLines(pv.tasks, ownLines);
+    const excluded = new Set<number>();
+    for (const cr of childResults) {
+      for (const l of cr.lines) excluded.add(l);
+    }
+    const ownTasks = pv.tasks.filter((t) => !excluded.has(t.line));
+
+    // "The whole heading IS the task list": an anchored subproject (heading /
+    // block link) without children whose range holds nothing but tasks.
+    let byTitle = false;
+    if (sub && sub.path && (sub.heading || sub.block) && !item.children.length && pv.file && ownTasks.length) {
+      const r = resolveRange(pv.text, sub);
+      if (r.ok) byTitle = isWholeTaskList(pv.text, r.range.start, r.range.end);
+    }
+
+    const section: ExportSection = {
+      level,
+      title: displayName(item) || (pv.file ? pv.file.basename : "") || "（未命名）",
+      link: item.link || "",
+      byTitle,
+      tasks: byTitle ? [] : toExportRows(ownTasks, (t) => this.exportRowOf(pv, t)),
+      children: childResults.map((c) => c.section),
+    };
+    const exposed = new Set<number>();
+    for (const l of ownLines) exposed.add(l);
+    for (const cr of childResults) {
+      for (const l of cr.lines) exposed.add(l);
+    }
+    return { section, lines: exposed };
+  }
+
+  /** Right-click entry: export one whole project subtree. */
+  private async exportProject(item: ProjectItem): Promise<void> {
+    const result = await this.collectExportSection(item, 1);
+    this.promptExportTarget(result.section);
+  }
+
+  /** Right-click entry: export one task as a single group. */
+  private exportTask(pv: PreviewData, t: PreviewTask, ownerId: string): void {
+    const owner = findItem(this.plugin.settings, ownerId);
+    const root: ExportSection = {
+      level: 1,
+      title: owner ? displayName(owner) : (pv.file ? pv.file.basename : "任务"),
+      link: owner ? owner.link : "",
+      byTitle: false,
+      tasks: [],
+      children: [{
+        level: 2,
+        title: t.text || "任务",
+        link: "",
+        byTitle: false,
+        tasks: [this.exportRowOf(pv, t)],
+        children: [],
+      }],
+    };
+    this.promptExportTarget(root);
+  }
+
+  private promptExportTarget(root: ExportSection): void {
+    new ExportTargetModal(this.app, "项目导出到笔记", (file, name) => {
+      void this.writeExportNote(file, name, root);
     }).open();
+  }
+
+  /** Clean one path segment for use as a note / folder name. */
+  private cleanExportSegment(s: string): string {
+    return String(s || "").replace(/[\\:*?"<>|#^]+/g, " ").replace(/\s+/g, " ").trim();
+  }
+
+  private async createExportNote(name: string, root: ExportSection): Promise<TFile | null> {
+    const parts = String(name || "").split("/").map((s) => this.cleanExportSegment(s)).filter(Boolean);
+    const base = parts.pop() || "导出项目";
+    let folderPath = parts.join("/");
+    if (!parts.length) {
+      // No folder in the name: park the note next to the active file.
+      const active = this.app.workspace.getActiveFile();
+      folderPath = active && active.parent ? active.parent.path : "";
+    }
+    if (folderPath && !(this.app.vault.getAbstractFileByPath(folderPath) instanceof TFolder)) {
+      let acc = "";
+      for (const seg of folderPath.split("/")) {
+        acc = acc ? acc + "/" + seg : seg;
+        if (!(this.app.vault.getAbstractFileByPath(acc) instanceof TFolder)) {
+          try { await this.app.vault.createFolder(acc); } catch (_e) { /* already exists */ }
+        }
+      }
+    }
+    const stem = (folderPath ? folderPath + "/" : "") + base;
+    const path = this.app.vault.getAvailablePath(stem, "md");
+    return await this.app.vault.create(path, serializeExportNote(root, "\n"));
+  }
+
+  /** Append (existing note, keeping its frontmatter and line endings) or create. */
+  private async writeExportNote(file: TFile | null, name: string, root: ExportSection): Promise<void> {
+    try {
+      if (!file) file = await this.createExportNote(name, root);
+      if (!file) return;
+      await this.app.vault.process(file, (text) => {
+        const eol = text.includes("\r\n") ? "\r\n" : "\n";
+        const block = serializeExportNote(root, eol);
+        const base = String(text || "").replace(/\s+$/, "");
+        return (base ? base + eol + eol : "") + block;
+      });
+      new Notice("已导出到 " + file.path);
+    } catch (e) {
+      new Notice("导出失败：" + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+
+  /**
+   * Right-click → 关联任务或项目. 0.4.4 (需求 2): when the last clipboard
+   * action was 复制当前项目/任务链接, attach that board-jump link directly —
+   * no picker modal — as a same-named jump row under this project/task.
+   */
+  private attachRef(anchor: string): void {
+    const last = this.lastBoardCopy;
+    if (last && last.link) {
+      // 0.4.5: one-shot — the copied board link attaches exactly once, then
+      // the memory clears so later 关联 calls go back to the normal picker.
+      this.lastBoardCopy = null;
+      if (!addRefLink(this.plugin.settings, anchor, last.link, last.text || "")) return;
+      this.revealRefAnchor(anchor);
+      void this.plugin.save().then(() => this.render());
+      new Notice("已挂接刚复制的链接：" + (last.text || last.link));
+      return;
+    }
+    new NotePickerModal(this.app, (link, _file, text) => {
+      if (!addRefLink(this.plugin.settings, anchor, link, text || "")) return;
+      this.revealRefAnchor(anchor);
+      void this.plugin.save().then(() => this.render());
+    }, false, (q) => this.boardLinkHits(q)).open();
+  }
+
+  /**
+   * 0.4.6 (需求 1): make a freshly attached ref row VISIBLE — the anchor row
+   * (a subproject especially, often collapsed by 独占展开) is expanded and a
+   * task anchor also opens its task panel before the render.
+   */
+  private revealRefAnchor(anchor: string): void {
+    const i = String(anchor).indexOf(":");
+    const pid = i >= 0 ? anchor.slice(0, i) : anchor;
+    const item = findItem(this.plugin.settings, pid);
+    if (!item) return;
+    if (item.collapsed) item.collapsed = false;
+    if (i >= 0) this.openPreview(pid);
+  }
+
+  /** 0.4.4: the last board link copied via 复制当前项目/任务链接; 0.4.5 one-shot — attachRef consumes and clears it. */
+  private lastBoardCopy: { link: string; text: string } | null = null;
+
+  /** 0.4.6 (需求 3): the board row the last in-board jump landed on — pushed
+   * to the back-stack as the "previous position" for the NEXT jump. */
+  private lastFocus: { projectId: string; line: number; name: string } | null = null;
+
+  /** 0.4.6: ref-row jumps record the anchor explicitly — hold the automatic
+   * lastFocus push so the stack keeps exactly one entry per jump. */
+  private navPushHold = false;
+
+  /**
+   * 0.4.4 (需求 1): a board-jump URI that lands on this project/task like the
+   * pinned summary does — paste it into any note and clicking jumps back to
+   * the board row (registered via registerObsidianProtocolHandler).
+   */
+  private boardUri(projectId: string, line: number, name: string): string {
+    const parts = ["project=" + encodeURIComponent(projectId)];
+    if (line >= 0) parts.push("line=" + String(line));
+    parts.push("name=" + encodeURIComponent(name || ""));
+    return "obsidian://tlp-jump?" + parts.join("&");
+  }
+
+  /**
+   * 0.4.4 (需求 4): whole-board project/task search for the link picker —
+   * the same hit collection as the toolbar search, mapped to board URIs.
+   */
+  private async boardLinkHits(query: string): Promise<BoardLinkHit[]> {
+    const raw = await this.collectSearchHits(query);
+    return raw.map((h) => ({
+      label: h.label,
+      detail: h.detail,
+      link: this.boardUri(h.projectId, h.kind === "task" ? h.line : -1, h.label),
+      text: h.label,
+    }));
   }
 
   /** Shared menu entries for project / task rows (0.2.1). */
   private addRefMenuItems(
     menu: { addItem: (cb: (mi: { setTitle: (t: string) => unknown; setIcon: (i: string) => unknown; onClick: (fn: () => void) => unknown }) => unknown) => unknown },
     anchor: string,
-    copySource: string | null,
+    copySource: { link: string; text: string } | null,
     copyLabel: string
   ): void {
     menu.addItem((mi) => mi.setTitle("关联任务或项目…").setIcon("link")
       .onClick(() => this.attachRef(anchor)));
     menu.addItem((mi) => mi.setTitle("复制当前" + copyLabel + "链接").setIcon("copy")
       .onClick(() => {
-        if (!copySource) {
+        if (!copySource || !copySource.link) {
           new Notice("这一行没有可复制的链接");
           return;
         }
-        void this.copyText(copySource, copyLabel);
+        // 0.4.4 (需求 2): remember it so the NEXT 关联任务或项目 attaches it
+        // directly — once (0.4.5 one-shot, cleared on use); a later copy
+        // re-arms the memory.
+        this.lastBoardCopy = { link: copySource.link, text: copySource.text };
+        void this.copyText(copySource.link, copyLabel);
       }));
     menu.addItem((mi) => mi.setTitle("返回前一位置").setIcon("undo-2")
       .onClick(() => void this.goBack()));
@@ -2263,7 +2838,7 @@ class BoardView extends ItemView {
       nameEl.title = ref.link + "（Ctrl+点击跳转；不可编辑，右键可删除）";
       nameEl.onclick = (e: MouseEvent) => {
         e.preventDefault();
-        if (e.ctrlKey || e.metaKey) void this.jumpTo(ref.link);
+        if (e.ctrlKey || e.metaKey) void this.jumpRefFrom(ref);
       };
       row.createEl("td", { cls: "tlb-c-count" }).createSpan({ cls: "tlb-hint", text: "关联" });
       row.createEl("td", { cls: "tlb-c-bar" }).createEl("span", { cls: "tlb-pct", text: "—" });
@@ -2472,6 +3047,25 @@ class BoardView extends ItemView {
   }
 
   /** 0.0.9: jump to the owner project in this board and locate the task row. */
+  /**
+   * 0.4.4 (需求 1/2/4): land on a board row from a copied tlp-jump link —
+   * same routing as the pinned summary (project → focusProject, task →
+   * focusTask with text fallback). Public: the plugin's protocol handler and
+   * jumpTo both funnel here.
+   */
+  async focusFromLink(projectId: string, line: number, name: string): Promise<void> {
+    if (!projectId) {
+      new Notice("链接缺少项目参数");
+      return;
+    }
+    if (!findItem(this.plugin.settings, projectId)) {
+      new Notice("链接指向的项目或任务已不存在" + (name ? "：" + name : ""));
+      return;
+    }
+    if (line >= 0) await this.focusTask(projectId, line, name);
+    else await this.focusProject(projectId);
+  }
+
   private async jumpToPinned(ref: PinnedRef): Promise<void> {
     const owner = findItem(this.plugin.settings, ref.projectId);
     if (!owner) {
@@ -2543,6 +3137,22 @@ class BoardView extends ItemView {
     this.previews.clear();
   }
 
+  /**
+   * 0.4.2: drop cached previews whose source is THIS note, right before a
+   * note→board jump resolves. Cached task line numbers go stale the moment
+   * the user edits the note (the board only re-reads previews on the next
+   * debounced render), and a stale cache made the distance fallback jump to
+   * whatever task USED to sit nearest the clicked line — the wrong task.
+   */
+  invalidatePreviewsForNote(path: string): void {
+    // Also drop the 30s parse cache for this note — a stale Doc would just
+    // rebuild the preview with the SAME stale line numbers.
+    clearDocCache(path);
+    for (const [id, pv] of this.previews) {
+      if (pv.file && pv.file.path === path) this.previews.delete(id);
+    }
+  }
+
   private toggleExpand(id: string): void {
     if (this.expanded.has(id)) this.expanded.delete(id);
     else this.openPreview(id);
@@ -2555,8 +3165,7 @@ class BoardView extends ItemView {
       new Notice("该任务没有关联笔记");
       return;
     }
-    // 0.2.1: remember the destination so 返回前一位置 can come back here.
-    this.pushNav({ link: pv.file.path, line: task.line, label: task.text || "第 " + (task.line + 1) + " 行" });
+    // 0.4.6: leaving the board for the source note is not recorded (需求 3).
     const leaf = this.app.workspace.getLeaf(true);
     try {
       // eState.line is 0-based in Obsidian's editor state.
@@ -3151,6 +3760,11 @@ class BoardView extends ItemView {
           item.setTitle("浏览备注").setIcon("menu")
             .onClick(() => this.openTaskNote(opv, t))
         );
+        // 0.4.3: export this single task into a note as a block-id link row.
+        menu.addItem((item) =>
+          item.setTitle("任务导出到笔记…").setIcon("file-output")
+            .onClick(() => this.exportTask(opv, t, oid))
+        );
         menu.addItem((item) =>
           item.setTitle("插入任务（同级）").setIcon("plus")
             .onClick(() => void this.insertTask(opv, t, false, oid))
@@ -3173,7 +3787,9 @@ class BoardView extends ItemView {
         menu.addItem((item2) => item2.setTitle("折叠全部项目和任务").setIcon("chevrons-down-up")
           .onClick(() => void this.plugin.toggleAllPanels()));
         // 0.2.1: attach a link row under this task / copy its wikilink / go back.
-        this.addRefMenuItems(menu, oid + ":" + t.line, this.taskLink(opv, t), "任务");
+        // 0.4.4 (需求 1): copy now yields a board-jump link (project + line).
+        const taskCopyName = t.text || "任务";
+        this.addRefMenuItems(menu, oid + ":" + t.line, { link: this.boardUri(oid, t.line, taskCopyName), text: taskCopyName }, "任务");
         menu.showAtMouseEvent(e);
       };
 
@@ -3764,6 +4380,7 @@ class TaskListSettingTab extends PluginSettingTab {
       })
       .addButton((b) => b.setButtonText("🔍 搜索笔记").onClick(() => {
         new NotePickerModal(this.app, (name, file) => {
+          if (!file) return;
           s.syncNote = name;
           s.syncNotePath = file.path;
           void this.plugin.save().then(() => {
@@ -3925,10 +4542,16 @@ class TaskListSettingTab extends PluginSettingTab {
 export default class TaskListPlugin extends Plugin {
   settings: BoardSettings = makeSettings();
   private timer: number | null = null;
+  /** 0.4.2: when the current modify-debounce window started (2s max-wait cap). */
+  private refreshScheduledAt = 0;
   /** 0.1.5: periodic backup timer; cleared on unload / settings change. */
   private syncTimer: number | null = null;
   /** 0.2.1: recent jump destinations for 右键 → 返回前一位置 (newest last). */
-  navHistory: Array<{ link: string; line?: number; label: string }> = [];
+  /** 0.4.6 (需求 2/3): in-board jump back-stack for 返回前一位置. */
+  navHistory: Array<
+    | { kind: "board"; projectId: string; line: number; name: string }
+    | { kind: "search"; query: string; page: number }
+  > = [];
 
   async onload(): Promise<void> {
     try {
@@ -3938,6 +4561,11 @@ export default class TaskListPlugin extends Plugin {
     }
 
     this.registerView(VIEW_TYPE, (leaf: WorkspaceLeaf) => new BoardView(leaf, this));
+
+    // 0.4.4 (需求 1): 复制当前项目/任务链接 produces obsidian://tlp-jump
+    // URIs. Clicking one (from any note) lands on the board row like the
+    // pinned summary jump.
+    this.registerObsidianProtocolHandler("tlp-jump", (params) => void this.openBoardAndFocus(params as Record<string, string>));
 
     this.addCommand({
       id: "open",
@@ -4073,18 +4701,23 @@ export default class TaskListPlugin extends Plugin {
       clicked = node ? node.textContent || "" : target.textContent || "";
     }
     const path = file.path;
+    // 0.4.2: stale-cache handling lives inside revealNoteLine/revealNoteText
+    // (they invalidate the clicked note's preview/doc caches before reading).
     const raw = await this.app.vault.cachedRead(file);
     const at = matchNoteLineByText(String(raw).split(/\r?\n/), clicked, near);
     let revealed = false;
     if (at !== null) {
-      const results = await Promise.all(this.boardViews().map((v) => v.revealNoteLine(path, at)));
+      // 0.4.2: pass the clicked text so the distance fallback can verify a
+      // far-away candidate instead of jumping to whatever line USED to be near.
+      const results = await Promise.all(this.boardViews().map((v) => v.revealNoteLine(path, at, clicked)));
       revealed = results.some(Boolean);
     }
     if (!revealed && clicked) {
       // 0.2.6: reading-mode text can differ from the source line (wikilinks,
       // bold, block ids). Fall back to matching the actual TASK text across
-      // all projects instead of giving up on the raw line number.
-      const results = await Promise.all(this.boardViews().map((v) => v.revealNoteText(clicked)));
+      // all projects instead of giving up on the raw line number. 0.4.2:
+      // same-note tasks outrank every other note's candidate.
+      const results = await Promise.all(this.boardViews().map((v) => v.revealNoteText(clicked, path)));
       revealed = results.some(Boolean);
     }
     return revealed;
@@ -4111,35 +4744,46 @@ export default class TaskListPlugin extends Plugin {
   }
 
   /**
-   * 0.3.5: whole-note links that had NO checklist tasks when they were added
-   * stay childless (taskHeadingTree finds nothing to derive). Once the linked
-   * note has grown to MORE than 3 checklist tasks (>=4), derive the "nearest
-   * heading that directly holds tasks" children automatically on the modify
-   * debounce — no refresh click / restart needed. Uses the same merge-style
-   * rederive, so manual children and deletion memory are respected. Only
-   * items with NO auto children are examined here; trees that already exist
-   * keep updating via the refresh button / reload.
+   * 0.3.5 / 0.4.2: whole-note links rederive their heading children on the
+   * modify debounce, so restructuring the note (new #### heading, tasks moved
+   * between sections) reflects in the board without a refresh click.
+   * - 0.3.5: a link that had NO checklist tasks when it was added stays
+   *   childless (taskHeadingTree finds nothing) until the note has grown to
+   *   MORE than 3 checklist tasks (>=4) — this avoids deriving an empty tree
+   *   on every keystroke in a still-empty note.
+   * - 0.4.2: links that ALREADY have auto children rederive unconditionally
+   *   on the modify debounce. rederiveHeadingChildren is merge-style and
+   *   idempotent (sameShape short-circuits when the tree is unchanged), so
+   *   manual children, deletion memory, ids, collapse states and anchors all
+   *   survive; the tree only rewrites when the headings actually moved.
    */
   async autoRederiveGrownNotes(path: string): Promise<boolean> {
     if (!getExpandHeadings(this.settings)) return false;
     let changed = false;
     const walk = async (list: ProjectItem[]): Promise<void> => {
       for (const it of list) {
-        if (it.link && !(it.children || []).some((c) => c.auto)) {
+        if (it.link) {
           const sub = parseLink(it.link);
           if (sub && sub.path && !sub.heading && !sub.block) {
             const file = fileFor(this.app, sub.path, "");
             if (file && file.path === path) {
-              let text = "";
-              try { text = await this.app.vault.cachedRead(file); } catch (_e) { text = ""; }
-              if (text) {
-                const lineCount = text.split(/\r?\n/).length;
-                const { total } = countTasks(tasksInRange(parseOutline(text).root, 0, lineCount));
-                if (total > 3) {
-                  try {
-                    changed = (await rederiveHeadingChildren(this.app, it, this.settings)) || changed;
-                  } catch (_e) { /* keep going; the next modify retries */ }
+              if (!(it.children || []).some((c) => c.auto)) {
+                let text = "";
+                try { text = await this.app.vault.cachedRead(file); } catch (_e) { text = ""; }
+                if (text) {
+                  const lineCount = text.split(/\r?\n/).length;
+                  const { total } = countTasks(tasksInRange(parseOutline(text).root, 0, lineCount));
+                  if (total > 3) {
+                    try {
+                      changed = (await rederiveHeadingChildren(this.app, it, this.settings)) || changed;
+                    } catch (_e) { /* keep going; the next modify retries */ }
+                  }
                 }
+              } else {
+                // 0.4.2: existing tree — merge-style rederive (idempotent).
+                try {
+                  changed = (await rederiveHeadingChildren(this.app, it, this.settings)) || changed;
+                } catch (_e) { /* keep going; the next modify retries */ }
               }
             }
           }
@@ -4284,12 +4928,26 @@ export default class TaskListPlugin extends Plugin {
 
   private scheduleRefresh(path: string): void {
     clearDocCache(path);
-    if (this.timer !== null) window.clearTimeout(this.timer);
+    const now = Date.now();
+    // 0.4.2: cap the debounce. A plain timer resets on EVERY modify, so
+    // continuous edits (typing a block, moving tasks around) could postpone
+    // refreshViews — and the 0.4.2 heading rederive — indefinitely. Once the
+    // current debounce window is older than 2s, stop resetting: let the
+    // pending timer fire (the extra tail timer just runs one idempotent
+    // refresh more).
+    if (this.timer !== null && now - this.refreshScheduledAt >= 2000) {
+      // keep the pending timer; the tail timer below runs after it, harmless.
+    } else if (this.timer !== null) {
+      window.clearTimeout(this.timer);
+    } else {
+      this.refreshScheduledAt = now;
+    }
     this.timer = window.setTimeout(() => {
       this.timer = null;
       void (async () => {
-        // 0.3.5: a whole-note link that started without tasks auto-derives its
-        // heading children once the note has grown past 3 checklist tasks.
+        // 0.3.5/0.4.2: whole-note links rederive their heading children on
+        // the modify debounce (threshold for still-childless links, merge
+        // rederive for existing trees).
         const grew = await this.autoRederiveGrownNotes(path);
         if (grew) await this.save();
         await this.refreshViews();
@@ -4306,5 +4964,28 @@ export default class TaskListPlugin extends Plugin {
     const view = leaf.view;
     if (view instanceof BoardView) await view.render();
     this.app.workspace.revealLeaf(leaf);
+  }
+
+  /** 0.4.4 (需求 1): open (or reuse) the board and focus the linked row. */
+  private async openBoardAndFocus(params: Record<string, string>): Promise<void> {
+    const pid = String(params.project || "");
+    const lineN = Number(params.line !== undefined ? params.line : -1);
+    const name = String(params.name || "");
+    if (!pid) {
+      new Notice("看板跳转链接缺少项目参数");
+      return;
+    }
+    let leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0] || null;
+    if (!leaf) {
+      await this.openBoard();
+      leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0] || null;
+    }
+    if (!leaf) {
+      new Notice("打不开任务看板");
+      return;
+    }
+    this.app.workspace.revealLeaf(leaf);
+    const view = leaf.view;
+    if (view instanceof BoardView) await view.focusFromLink(pid, Number.isFinite(lineN) ? lineN : -1, name);
   }
 }

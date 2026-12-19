@@ -19,6 +19,7 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 // main.ts
 var main_exports = {};
 __export(main_exports, {
+  NotePickerModal: () => NotePickerModal,
   clearDocCache: () => clearDocCache,
   default: () => TaskListPlugin,
   matchSearchQuery: () => matchSearchQuery,
@@ -768,6 +769,100 @@ function bestTextMatch(candidates, clicked) {
     }
   }
   return best;
+}
+function toExportRows(tasks, map) {
+  const walk = (list) => (Array.isArray(list) ? list : []).map((t) => ({
+    ...map(t),
+    children: walk(Array.isArray(t.children) ? t.children : [])
+  }));
+  return walk(tasks);
+}
+function exportHeadingLink(link, title) {
+  const raw = String(link || "").trim();
+  if (!raw)
+    return "";
+  const inner = raw.replace(/^\[\[/, "").replace(/\]\]$/, "").split("|")[0].trim();
+  if (!inner)
+    return "";
+  const targetName = inner.includes("#") ? inner.slice(inner.indexOf("#") + 1).replace(/^\^/, "").trim() : "";
+  const display = String(title || "").trim();
+  if (display && targetName && display === targetName)
+    return "[[" + inner + "]]";
+  return "[[" + inner + "|" + display + "]]";
+}
+function exportHeadingText(title) {
+  return String(title || "").replace(/[\r\n]+/g, " ").replace(/^\s*#+\s*/, "").replace(/%%[\s\S]*?%%/g, "").trim();
+}
+function serializeExportNote(root, eol = "\n") {
+  const safeTitle = exportHeadingText(root.title) || "导出项目";
+  const lines = [];
+  const drawTask = (t, indent) => {
+    const link = String(t.link || "").trim();
+    lines.push(indent + "- " + (link || exportHeadingText(t.text) || "（任务）"));
+    for (const n of Array.isArray(t.notes) ? t.notes : []) {
+      const note = String(n || "").replace(/[\r\n]+/g, " ").trim();
+      if (note)
+        lines.push(indent + "	> " + note);
+    }
+    for (const c of Array.isArray(t.children) ? t.children : [])
+      drawTask(c, indent + "	");
+  };
+  const headingLink = exportHeadingLink(root.link, safeTitle);
+  const hashes = "#".repeat(Math.max(1, Math.min(3, root.level)));
+  lines.push(hashes + " " + (headingLink || safeTitle));
+  if (!root.byTitle) {
+    for (const t of root.tasks || [])
+      drawTask(t, "");
+  }
+  const drawChildren = (kids, level, indent) => {
+    for (const c of kids || []) {
+      const title = exportHeadingText(c.title) || "（子项目）";
+      const link = exportHeadingLink(c.link, title);
+      const lv = c.level || level;
+      if (lv <= 3) {
+        if (lines.length && lines[lines.length - 1] !== "")
+          lines.push("");
+        lines.push("#".repeat(lv) + " " + (link || title));
+        if (!c.byTitle) {
+          for (const t of c.tasks || [])
+            drawTask(t, indent);
+        }
+        drawChildren(c.children || [], lv + 1, indent);
+      } else {
+        lines.push(indent + "- " + (link || title));
+        if (!c.byTitle) {
+          for (const t of c.tasks || [])
+            drawTask(t, indent + "	");
+        }
+        drawChildren(c.children || [], lv + 1, indent + "	");
+      }
+    }
+  };
+  drawChildren(root.children || [], Math.max(2, root.level + 1), "");
+  while (lines.length && lines[lines.length - 1] === "")
+    lines.pop();
+  return lines.join(eol) + eol;
+}
+function isWholeTaskList(text, start, end) {
+  var _a;
+  const lines = String(text != null ? text : "").split(/\r?\n/);
+  let sawTask = false;
+  for (let i = Math.max(0, Math.floor(start)); i < Math.min(lines.length, Math.floor(end)); i += 1) {
+    const l = lines[i];
+    if (!l || !l.trim())
+      continue;
+    if (/^\s*[-*+]\s+\[[ xX\/\-?>!]\]/.test(l)) {
+      sawTask = true;
+      continue;
+    }
+    if (/^\s*(?:>\s?)/.test(l))
+      continue;
+    const lead = ((_a = /^(\s*)/.exec(l)) == null ? void 0 : _a[1]) || "";
+    if (lead.length >= 2 || lead.indexOf("	") >= 0)
+      continue;
+    return false;
+  }
+  return sawTask;
 }
 
 // model.ts
@@ -2071,10 +2166,11 @@ function flattenTasks(list, prefix, out) {
   }
 }
 var NotePickerModal = class extends import_obsidian.Modal {
-  constructor(app, onPick, plain = false) {
+  constructor(app, onPick, plain = false, boardSearch) {
     super(app);
     this.onPick = onPick;
     this.plain = plain;
+    this.boardSearch = boardSearch;
     this.query = "";
     this.listEl = null;
     this.detailEl = null;
@@ -2085,7 +2181,7 @@ var NotePickerModal = class extends import_obsidian.Modal {
     contentEl.createEl("h2", { text: "选择库内笔记" });
     contentEl.createDiv({
       cls: "tlb-hint",
-      text: "输入 [[笔记名 或直接输入关键词搜索；选中笔记后可继续选内部标题或块 ID。"
+      text: "输入 [[笔记名、完整 [[笔记#标题]] / [[笔记#^块ID]]，或直接输入关键词（同时搜索看板项目/任务）。"
     });
     const row = contentEl.createDiv({ cls: "tlb-form-row" });
     const input = row.createEl("input", { type: "text", placeholder: "[[笔记名 或 关键词" });
@@ -2098,26 +2194,77 @@ var NotePickerModal = class extends import_obsidian.Modal {
     this.detailEl = contentEl.createDiv({ cls: "tlb-picker-detail" });
     void this.search();
   }
+  findNote(name) {
+    const want = name.toLowerCase();
+    const all = this.app.vault.getMarkdownFiles();
+    return all.find((f) => f.basename === name) || all.find((f) => f.basename.toLowerCase() === want) || all.find((f) => f.path.toLowerCase() === want || f.path.toLowerCase() === want + ".md") || all.find((f) => f.path.toLowerCase().endsWith("/" + want + ".md")) || null;
+  }
   async search() {
     if (!this.listEl)
       return;
     this.listEl.empty();
     if (this.detailEl)
       this.detailEl.empty();
-    const q = this.query.trim().replace(/^\[\[/, "").replace(/\]\]$/, "").toLowerCase();
+    const raw = this.query.trim();
+    const full = /^\[\[([^\[\]#|]+)(?:#([^\[\]#|]+))?\]\]?$/.exec(raw);
+    if (full) {
+      const name = full[1].trim();
+      const target = full[2] ? full[2].trim() : "";
+      const file = this.findNote(name);
+      if (!file) {
+        this.listEl.createDiv({ cls: "tlb-hint", text: "未找到笔记「" + name + "」，以下是名称相近的笔记：" });
+        const q2 = name.toLowerCase();
+        const near = this.app.vault.getMarkdownFiles().filter((f) => f.basename.toLowerCase().includes(q2) || f.path.toLowerCase().includes(q2)).slice(0, 40);
+        if (!near.length) {
+          this.listEl.createDiv({ cls: "tlb-hint", text: "没有匹配的笔记。" });
+          return;
+        }
+        for (const f of near) {
+          const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: f.basename });
+          b.title = f.path;
+          b.onclick = () => void this.showDetail(f);
+        }
+        return;
+      }
+      this.listEl.createDiv({ cls: "tlb-hint", text: "已定位笔记：" + file.path });
+      await this.showDetail(file, target);
+      return;
+    }
+    const q = raw.replace(/^\[\[/, "").replace(/\]\]$/, "").toLowerCase();
     const all = this.app.vault.getMarkdownFiles();
     const hits = (q ? all.filter((f) => f.basename.toLowerCase().includes(q) || f.path.toLowerCase().includes(q)) : all).slice(0, 40);
     if (!hits.length) {
       this.listEl.createDiv({ cls: "tlb-hint", text: "没有匹配的笔记。" });
-      return;
+    } else {
+      const head = this.listEl.createDiv({ cls: "tlb-hint", text: "库内笔记" });
+      head.style.marginTop = "0";
+      for (const f of hits) {
+        const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: f.basename });
+        b.title = f.path;
+        b.onclick = () => void this.showDetail(f);
+      }
     }
-    for (const f of hits) {
-      const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: f.basename });
-      b.title = f.path;
-      b.onclick = () => void this.showDetail(f);
+    if (this.boardSearch && q) {
+      let board = [];
+      try {
+        board = await this.boardSearch(raw);
+      } catch (_e) {
+        board = [];
+      }
+      if (board.length) {
+        this.listEl.createDiv({ cls: "tlb-hint", text: "看板项目/任务（点击挂为跳转链接）" });
+        for (const h of board) {
+          const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: (h.link.indexOf("line=") >= 0 ? "☑ " : "◈ ") + h.label });
+          b.title = h.detail;
+          b.onclick = () => {
+            this.onPick(h.link, null, h.text);
+            this.close();
+          };
+        }
+      }
     }
   }
-  async showDetail(file) {
+  async showDetail(file, wantTarget = "") {
     if (!this.detailEl)
       return;
     this.detailEl.empty();
@@ -2130,8 +2277,48 @@ var NotePickerModal = class extends import_obsidian.Modal {
         this.close();
       };
     };
+    if (wantTarget) {
+      let text2 = "";
+      try {
+        text2 = await this.app.vault.cachedRead(file);
+      } catch (_e) {
+      }
+      const heads2 = [];
+      const blocks2 = [];
+      for (const l of text2.split(/\r?\n/)) {
+        const hm = /^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$/.exec(l);
+        if (hm) {
+          const hname = headingName(hm[1]);
+          if (hname && heads2.indexOf(hname) < 0)
+            heads2.push(hname);
+        }
+        const bm = /\s\^([A-Za-z0-9_-]+)\s*$/.exec(l);
+        if (bm && blocks2.indexOf(bm[1]) < 0)
+          blocks2.push(bm[1]);
+      }
+      const isBlock = wantTarget.charAt(0) === "^";
+      const blockId = isBlock ? wantTarget.slice(1) : "";
+      const valid = isBlock ? blocks2.indexOf(blockId) >= 0 : heads2.indexOf(wantTarget) >= 0;
+      const box = this.detailEl;
+      const direct = box.createEl("button", {
+        cls: "tlb-picker-item tlb-picker-direct",
+        text: valid ? "添加 [[" + file.basename + "#" + wantTarget + "]]" : "未找到该" + (isBlock ? "块 ID" : "标题") + "：" + wantTarget
+      });
+      if (valid) {
+        direct.title = "添加为关联行";
+        direct.onclick = () => {
+          this.onPick("[[" + file.basename + "#" + wantTarget + "]]", file);
+          this.close();
+        };
+      } else {
+        direct.disabled = true;
+        direct.title = "在 " + file.basename + " 中没有这个" + (isBlock ? "块 ID" : "标题") + "，可从下方列表另选。";
+      }
+    }
     add("整篇笔记", this.plain ? file.basename : "[[" + file.basename + "]]", file);
     if (this.plain)
+      return;
+    if (wantTarget)
       return;
     let text = "";
     try {
@@ -2157,6 +2344,81 @@ var NotePickerModal = class extends import_obsidian.Modal {
       add("# " + h, "[[" + file.basename + "#" + h + "]]", file);
     for (const id of blocks.slice(0, 40))
       add("^" + id, "[[" + file.basename + "#^" + id + "]]", file);
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+var ExportTargetModal = class extends import_obsidian.Modal {
+  constructor(app, titleText, onPick) {
+    super(app);
+    this.titleText = titleText;
+    this.onPick = onPick;
+    this.query = "";
+    this.listEl = null;
+    this.input = null;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: this.titleText });
+    contentEl.createDiv({
+      cls: "tlb-hint",
+      text: "输入关键词匹配现有笔记，或直接输入新笔记名（可含 子文件夹/名称）新建。回车选中第一项。"
+    });
+    const row = contentEl.createDiv({ cls: "tlb-form-row" });
+    this.input = row.createEl("input", { type: "text", placeholder: "笔记名或关键词" });
+    this.input.oninput = () => {
+      this.query = this.input ? this.input.value : "";
+      this.search();
+    };
+    this.input.onkeydown = (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        const first = this.listEl ? this.listEl.querySelector("button.tlb-picker-item") : null;
+        if (first)
+          first.click();
+      }
+    };
+    this.listEl = contentEl.createDiv({ cls: "tlb-picker-list" });
+    this.search();
+  }
+  search() {
+    if (!this.listEl)
+      return;
+    this.listEl.empty();
+    const raw = this.query.trim().replace(/^\[\[/, "").replace(/\]\]$/, "");
+    const exact = raw ? this.app.vault.getMarkdownFiles().find((f) => f.basename === raw || f.path === raw || f.path === raw + ".md") : null;
+    if (exact) {
+      const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: "追加到「" + exact.basename + "」" });
+      b.title = exact.path;
+      b.onclick = () => {
+        this.onPick(exact, exact.basename);
+        this.close();
+      };
+    } else if (raw) {
+      const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: "＋ 新建笔记「" + raw + "」" });
+      b.onclick = () => {
+        this.onPick(null, raw);
+        this.close();
+      };
+    }
+    const q = raw.toLowerCase();
+    const all = this.app.vault.getMarkdownFiles();
+    const hits = (q ? all.filter((f) => f.basename.toLowerCase().includes(q) || f.path.toLowerCase().includes(q)) : all).slice(0, 30);
+    for (const f of hits) {
+      if (exact && f.path === exact.path)
+        continue;
+      const b = this.listEl.createEl("button", { cls: "tlb-picker-item", text: f.basename });
+      b.title = f.path;
+      b.onclick = () => {
+        this.onPick(f, f.basename);
+        this.close();
+      };
+    }
+    if (!exact && !raw && !hits.length) {
+      this.listEl.createDiv({ cls: "tlb-hint", text: "输入笔记名或关键词。" });
+    }
   }
   onClose() {
     this.contentEl.empty();
@@ -2447,6 +2709,9 @@ var BoardView = class extends import_obsidian.ItemView {
     this.notePopHovered = false;
     this.noteRows = /* @__PURE__ */ new WeakMap();
     this.notePopAnchor = null;
+    this.lastBoardCopy = null;
+    this.lastFocus = null;
+    this.navPushHold = false;
   }
   onClose() {
     this.hideNotePopover();
@@ -2578,6 +2843,18 @@ var BoardView = class extends import_obsidian.ItemView {
     await walk(this.plugin.settings.projects);
   }
   async jumpTo(link) {
+    var _a;
+    if (String(link).indexOf("obsidian://tlp-jump?") === 0) {
+      try {
+        const u = new URL(String(link));
+        const pid = u.searchParams.get("project") || "";
+        const lineN = Number((_a = u.searchParams.get("line")) != null ? _a : "-1");
+        await this.focusFromLink(pid, Number.isFinite(lineN) ? lineN : -1, u.searchParams.get("name") || "");
+      } catch (_e) {
+        new import_obsidian.Notice("看板跳转链接无法解析：" + link);
+      }
+      return;
+    }
     const sub = parseLink(link);
     if (!sub || !sub.path)
       return;
@@ -2586,10 +2863,6 @@ var BoardView = class extends import_obsidian.ItemView {
       new import_obsidian.Notice("找不到已存在的笔记：" + sub.path);
       return;
     }
-    this.pushNav({
-      link: file.path,
-      label: sub.heading ? sub.heading : sub.block ? "^" + sub.block : file.basename
-    });
     const leaf = this.app.workspace.getLeaf(true);
     try {
       const state = {};
@@ -2792,6 +3065,7 @@ var BoardView = class extends import_obsidian.ItemView {
           e.stopPropagation();
           const menu = new import_obsidian.Menu(this.app);
           menu.addItem((mi) => mi.setTitle("存档该项目").setIcon("archive").onClick(() => void this.archiveProject(item.id)));
+          menu.addItem((mi) => mi.setTitle("项目导出到笔记…").setIcon("file-output").onClick(() => void this.exportProject(item)));
           const isPinnedProject = isProjectPinned(this.plugin.settings, item.id);
           menu.addItem((mi) => mi.setTitle(isPinnedProject ? "取消置顶（移出汇总）" : "置顶该子项目到汇总").setIcon(isPinnedProject ? "x" : "pin").onClick(() => {
             if (isPinnedProject)
@@ -2801,7 +3075,8 @@ var BoardView = class extends import_obsidian.ItemView {
             void this.plugin.save().then(() => this.render());
           }));
           menu.addItem((mi) => mi.setTitle("折叠全部项目和任务").setIcon("chevrons-down-up").onClick(() => void this.plugin.toggleAllPanels()));
-          this.addRefMenuItems(menu, item.id, item.link || null, "项目");
+          const copyName = displayName(item) || "项目";
+          this.addRefMenuItems(menu, item.id, { link: this.boardUri(item.id, -1, copyName), text: copyName }, "项目");
           menu.showAtMouseEvent(e);
         };
         const pv = await this.previewFor(item);
@@ -3022,6 +3297,18 @@ var BoardView = class extends import_obsidian.ItemView {
       this.searchHits = [];
       return;
     }
+    this.searchHits = await this.collectSearchHits(query);
+    if (!this.searchHits.length) {
+      box.removeClass("tlb-search-hidden");
+      box.createDiv({ cls: "tlb-hint", text: "没有匹配项：" + query });
+      return;
+    }
+    this.renderSearchPage(box, query);
+  }
+  async collectSearchHits(query) {
+    const parsedQ = parseSearchQuery(String(query || ""));
+    const q = String(query || "").trim().toLowerCase();
+    const hayMatch = (hay) => parsedQ ? matchSearchQuery(hay.toLowerCase(), parsedQ) : hay.toLowerCase().includes(q);
     const hits = [];
     const seenTasks = /* @__PURE__ */ new Set();
     const walk = async (list) => {
@@ -3059,13 +3346,7 @@ var BoardView = class extends import_obsidian.ItemView {
       }
     };
     await walk(this.plugin.settings.projects);
-    this.searchHits = hits;
-    if (!hits.length) {
-      box.removeClass("tlb-search-hidden");
-      box.createDiv({ cls: "tlb-hint", text: "没有匹配项：" + query });
-      return;
-    }
-    this.renderSearchPage(box, query);
+    return hits;
   }
   renderSearchPage(box, query) {
     box.empty();
@@ -3097,10 +3378,7 @@ var BoardView = class extends import_obsidian.ItemView {
       const btn = row.createEl("button", { cls: "tlb-search-jump", text: (hit.kind === "project" ? "◈ " : "☑ ") + hit.label });
       btn.title = "点击定位到看板位置：" + hit.detail;
       btn.onclick = () => {
-        if (hit.kind === "project")
-          void this.focusProject(hit.projectId);
-        else
-          void this.focusSearchHit(hit);
+        void this.focusSearchHitFromResults(hit);
       };
       row.createSpan({ cls: "tlb-hint", text: hit.detail });
       if (hit.kind === "task" && hit.task) {
@@ -3119,7 +3397,39 @@ var BoardView = class extends import_obsidian.ItemView {
       return;
     await this.focusTask(hit.projectId, hit.line, text);
   }
+  async focusSearchHitFromResults(hit) {
+    const q = String(this.searchText || "").trim();
+    if (!q) {
+      if (hit.kind === "project")
+        await this.focusProject(hit.projectId);
+      else
+        await this.focusSearchHit(hit);
+      return;
+    }
+    this.pushSearchNav(q, this.searchPage);
+    this.navPushHold = true;
+    try {
+      if (hit.kind === "project")
+        await this.focusProject(hit.projectId);
+      else
+        await this.focusSearchHit(hit);
+    } finally {
+      this.navPushHold = false;
+    }
+  }
+  pushSearchNav(query, page) {
+    const h = this.plugin.navHistory;
+    const last = h[h.length - 1];
+    if (last && last.kind === "search" && last.query === query && last.page === page)
+      return;
+    h.push({ kind: "search", query, page });
+    if (h.length > 50)
+      h.splice(0, h.length - 50);
+  }
   async focusProject(id) {
+    const from = this.lastFocus;
+    if (from && !this.navPushHold && !(from.projectId === id && from.line === -1))
+      this.pushBoardNav(from);
     const changed = this.expandAncestors(id);
     if (changed)
       await this.plugin.save();
@@ -3133,8 +3443,13 @@ var BoardView = class extends import_obsidian.ItemView {
     if (typeof target.scrollIntoView === "function")
       target.scrollIntoView({ block: "center" });
     this.flashOff(target);
+    const it = findItem(this.plugin.settings, id);
+    this.lastFocus = { projectId: id, line: -1, name: it ? displayName(it) : "" };
   }
   async focusTask(id, line2, text) {
+    const from = this.lastFocus;
+    if (from && !this.navPushHold && !(from.projectId === id && from.line === line2))
+      this.pushBoardNav(from);
     let changed = this.expandAncestors(id);
     const self = findItem(this.plugin.settings, id);
     if (self && self.collapsed) {
@@ -3164,6 +3479,7 @@ var BoardView = class extends import_obsidian.ItemView {
           projRow.scrollIntoView({ block: "center" });
         this.flashOff(projRow);
       }
+      this.lastFocus = { projectId: id, line: -1, name: String(text || "") };
       new import_obsidian.Notice("已展开项目；该任务行可能已被移动或删除");
       return;
     }
@@ -3171,6 +3487,7 @@ var BoardView = class extends import_obsidian.ItemView {
     if (typeof target.scrollIntoView === "function")
       target.scrollIntoView({ block: "center" });
     this.flashOff(target);
+    this.lastFocus = { projectId: id, line: line2, name: String(text || "") };
   }
   armReveal() {
     const win = this.contentEl.ownerDocument.defaultView;
@@ -3199,11 +3516,15 @@ var BoardView = class extends import_obsidian.ItemView {
     const wanted = path ? fileFor(this.app, path, "") : null;
     if (path && !wanted)
       return false;
+    if (wanted)
+      this.invalidatePreviewsForNote(wanted.path);
     let best = null;
     const consider = (item, tasks, depth) => {
       const specific = String(item.link || "").indexOf("#") >= 0;
       for (const t of tasks) {
         const score = t.line === at ? 0 : t.noteLines.indexOf(at) >= 0 ? 1 : 2 + Math.abs(t.line - at);
+        if (score >= 2 && text && Math.abs(t.line - at) > 15 && bestTextMatch([t.text], text) === null)
+          continue;
         const cur = best;
         if (!cur || score < cur.score || score === cur.score && specific && depth > cur.depth) {
           best = { id: item.id, line: t.line, score, depth };
@@ -3228,27 +3549,31 @@ var BoardView = class extends import_obsidian.ItemView {
     await this.focusTask(hit.id, hit.line, text);
     return true;
   }
-  async revealNoteText(clicked) {
+  async revealNoteText(clicked, path) {
     if (!clicked || !String(clicked).trim())
       return false;
+    const wanted = path ? fileFor(this.app, path, "") : null;
+    if (wanted)
+      this.invalidatePreviewsForNote(wanted.path);
     let best = null;
-    const consider = (item, tasks) => {
+    const consider = (item, tasks, foreign) => {
       const texts = tasks.map((t) => t.text);
       const idx = bestTextMatch(texts, clicked);
       if (idx !== null && idx >= 0 && idx < tasks.length) {
         const t = tasks[idx];
-        const score = Math.abs(t.text.length - String(clicked).length);
+        const score = Math.abs(t.text.length - String(clicked).length) + (foreign ? 5e3 : 0);
         const cur = best;
         if (!cur || score < cur.score)
           best = { id: item.id, line: t.line, text: t.text, score };
       }
       for (const t of tasks)
-        consider(item, t.children || []);
+        consider(item, t.children || [], foreign);
     };
     const walk = async (list) => {
       for (const item of list) {
         const pv = await this.previewFor(item);
-        consider(item, pv.tasks);
+        const foreign = !!(wanted && pv.file && pv.file.path !== wanted.path);
+        consider(item, pv.tasks, foreign);
         await walk(item.children || []);
       }
     };
@@ -3314,11 +3639,38 @@ var BoardView = class extends import_obsidian.ItemView {
         this.expanded.delete(openId);
     }
   }
-  pushNav(entry) {
+  pushBoardNav(pos) {
+    if (!pos || !pos.projectId)
+      return;
     const h = this.plugin.navHistory;
-    h.push(entry);
+    const last = h[h.length - 1];
+    if (last && last.projectId === pos.projectId && last.line === pos.line)
+      return;
+    h.push({ kind: "board", projectId: pos.projectId, line: pos.line, name: pos.name || "" });
     if (h.length > 50)
       h.splice(0, h.length - 50);
+  }
+  boardPosFromAnchor(anchor) {
+    const i = String(anchor).indexOf(":");
+    const pid = i >= 0 ? anchor.slice(0, i) : anchor;
+    const lineN = i >= 0 ? Number(anchor.slice(i + 1)) : -1;
+    const item = findItem(this.plugin.settings, pid);
+    if (!item)
+      return null;
+    return { projectId: pid, line: Number.isFinite(lineN) ? lineN : -1, name: displayName(item) };
+  }
+  async jumpRefFrom(ref) {
+    if (String(ref.link).indexOf("obsidian://tlp-jump?") === 0) {
+      this.pushBoardNav(this.boardPosFromAnchor(ref.anchor));
+      this.navPushHold = true;
+      try {
+        await this.jumpTo(ref.link);
+      } finally {
+        this.navPushHold = false;
+      }
+      return;
+    }
+    void this.jumpTo(ref.link);
   }
   async goBack() {
     const entry = this.plugin.navHistory.pop();
@@ -3326,21 +3678,19 @@ var BoardView = class extends import_obsidian.ItemView {
       new import_obsidian.Notice("没有可返回的前一位置");
       return;
     }
-    if (typeof entry.line === "number" && entry.line >= 0) {
-      const file = fileFor(this.app, entry.link, "");
-      if (!file) {
-        new import_obsidian.Notice("找不到已存在的笔记：" + entry.link);
-        return;
-      }
-      const leaf = this.app.workspace.getLeaf(true);
-      try {
-        await leaf.openFile(file, { eState: { line: entry.line } });
-      } catch (_e) {
-        await leaf.openFile(file);
-      }
-    } else {
-      await this.jumpTo(entry.link);
+    if (entry.kind === "search") {
+      if (this.lastFocus)
+        this.pushBoardNav(this.lastFocus);
+      this.searchText = entry.query;
+      this.searchPage = Math.max(0, entry.page || 0);
+      await this.render();
+      return;
     }
+    if (entry.kind === "board") {
+      await this.focusFromLink(entry.projectId, entry.line, entry.name);
+      return;
+    }
+    await this.goBack();
   }
   async copyText(text, label) {
     try {
@@ -3377,21 +3727,189 @@ var BoardView = class extends import_obsidian.ItemView {
     }
     return "[[" + pv.file.basename + "]]";
   }
-  attachRef(anchor) {
-    new NotePickerModal(this.app, (link) => {
-      if (!addRefLink(this.plugin.settings, anchor, link, ""))
-        return;
-      void this.plugin.save().then(() => this.render());
+  exportRowOf(pv, t) {
+    const blockM = /\s\^([A-Za-z0-9_-]+)\s*$/.exec(String(t.raw || ""));
+    let link = "";
+    if (blockM && pv.file) {
+      link = "[[" + pv.file.basename + "#^" + blockM[1] + "]]";
+    } else {
+      const tl = this.taskLink(pv, t);
+      const alias = String(t.text || "").trim();
+      if (tl)
+        link = alias ? tl.replace(/\]\]$/, "|" + alias + "]]") : tl;
+    }
+    return { link, text: t.text, notes: t.notes.slice(), children: [] };
+  }
+  async collectExportSection(item, level) {
+    const pv = await this.previewFor(item);
+    const sub = parseLink(item.link || "");
+    const childResults = [];
+    for (const c of item.children || []) {
+      childResults.push(await this.collectExportSection(c, level + 1));
+    }
+    const collectLines = (rows2, out) => {
+      for (const t of rows2) {
+        out.add(t.line);
+        collectLines(t.children, out);
+      }
+    };
+    const ownLines = /* @__PURE__ */ new Set();
+    collectLines(pv.tasks, ownLines);
+    const excluded = /* @__PURE__ */ new Set();
+    for (const cr of childResults) {
+      for (const l of cr.lines)
+        excluded.add(l);
+    }
+    const ownTasks = pv.tasks.filter((t) => !excluded.has(t.line));
+    let byTitle = false;
+    if (sub && sub.path && (sub.heading || sub.block) && !item.children.length && pv.file && ownTasks.length) {
+      const r = resolveRange(pv.text, sub);
+      if (r.ok)
+        byTitle = isWholeTaskList(pv.text, r.range.start, r.range.end);
+    }
+    const section = {
+      level,
+      title: displayName(item) || (pv.file ? pv.file.basename : "") || "（未命名）",
+      link: item.link || "",
+      byTitle,
+      tasks: byTitle ? [] : toExportRows(ownTasks, (t) => this.exportRowOf(pv, t)),
+      children: childResults.map((c) => c.section)
+    };
+    const exposed = /* @__PURE__ */ new Set();
+    for (const l of ownLines)
+      exposed.add(l);
+    for (const cr of childResults) {
+      for (const l of cr.lines)
+        exposed.add(l);
+    }
+    return { section, lines: exposed };
+  }
+  async exportProject(item) {
+    const result = await this.collectExportSection(item, 1);
+    this.promptExportTarget(result.section);
+  }
+  exportTask(pv, t, ownerId) {
+    const owner = findItem(this.plugin.settings, ownerId);
+    const root = {
+      level: 1,
+      title: owner ? displayName(owner) : pv.file ? pv.file.basename : "任务",
+      link: owner ? owner.link : "",
+      byTitle: false,
+      tasks: [],
+      children: [{
+        level: 2,
+        title: t.text || "任务",
+        link: "",
+        byTitle: false,
+        tasks: [this.exportRowOf(pv, t)],
+        children: []
+      }]
+    };
+    this.promptExportTarget(root);
+  }
+  promptExportTarget(root) {
+    new ExportTargetModal(this.app, "项目导出到笔记", (file, name) => {
+      void this.writeExportNote(file, name, root);
     }).open();
+  }
+  cleanExportSegment(s) {
+    return String(s || "").replace(/[\\:*?"<>|#^]+/g, " ").replace(/\s+/g, " ").trim();
+  }
+  async createExportNote(name, root) {
+    const parts = String(name || "").split("/").map((s) => this.cleanExportSegment(s)).filter(Boolean);
+    const base = parts.pop() || "导出项目";
+    let folderPath = parts.join("/");
+    if (!parts.length) {
+      const active = this.app.workspace.getActiveFile();
+      folderPath = active && active.parent ? active.parent.path : "";
+    }
+    if (folderPath && !(this.app.vault.getAbstractFileByPath(folderPath) instanceof import_obsidian.TFolder)) {
+      let acc = "";
+      for (const seg of folderPath.split("/")) {
+        acc = acc ? acc + "/" + seg : seg;
+        if (!(this.app.vault.getAbstractFileByPath(acc) instanceof import_obsidian.TFolder)) {
+          try {
+            await this.app.vault.createFolder(acc);
+          } catch (_e) {
+          }
+        }
+      }
+    }
+    const stem = (folderPath ? folderPath + "/" : "") + base;
+    const path = this.app.vault.getAvailablePath(stem, "md");
+    return await this.app.vault.create(path, serializeExportNote(root, "\n"));
+  }
+  async writeExportNote(file, name, root) {
+    try {
+      if (!file)
+        file = await this.createExportNote(name, root);
+      if (!file)
+        return;
+      await this.app.vault.process(file, (text) => {
+        const eol = text.includes("\r\n") ? "\r\n" : "\n";
+        const block = serializeExportNote(root, eol);
+        const base = String(text || "").replace(/\s+$/, "");
+        return (base ? base + eol + eol : "") + block;
+      });
+      new import_obsidian.Notice("已导出到 " + file.path);
+    } catch (e) {
+      new import_obsidian.Notice("导出失败：" + (e instanceof Error ? e.message : String(e)));
+    }
+  }
+  attachRef(anchor) {
+    const last = this.lastBoardCopy;
+    if (last && last.link) {
+      this.lastBoardCopy = null;
+      if (!addRefLink(this.plugin.settings, anchor, last.link, last.text || ""))
+        return;
+      this.revealRefAnchor(anchor);
+      void this.plugin.save().then(() => this.render());
+      new import_obsidian.Notice("已挂接刚复制的链接：" + (last.text || last.link));
+      return;
+    }
+    new NotePickerModal(this.app, (link, _file, text) => {
+      if (!addRefLink(this.plugin.settings, anchor, link, text || ""))
+        return;
+      this.revealRefAnchor(anchor);
+      void this.plugin.save().then(() => this.render());
+    }, false, (q) => this.boardLinkHits(q)).open();
+  }
+  revealRefAnchor(anchor) {
+    const i = String(anchor).indexOf(":");
+    const pid = i >= 0 ? anchor.slice(0, i) : anchor;
+    const item = findItem(this.plugin.settings, pid);
+    if (!item)
+      return;
+    if (item.collapsed)
+      item.collapsed = false;
+    if (i >= 0)
+      this.openPreview(pid);
+  }
+  boardUri(projectId, line2, name) {
+    const parts = ["project=" + encodeURIComponent(projectId)];
+    if (line2 >= 0)
+      parts.push("line=" + String(line2));
+    parts.push("name=" + encodeURIComponent(name || ""));
+    return "obsidian://tlp-jump?" + parts.join("&");
+  }
+  async boardLinkHits(query) {
+    const raw = await this.collectSearchHits(query);
+    return raw.map((h) => ({
+      label: h.label,
+      detail: h.detail,
+      link: this.boardUri(h.projectId, h.kind === "task" ? h.line : -1, h.label),
+      text: h.label
+    }));
   }
   addRefMenuItems(menu, anchor, copySource, copyLabel) {
     menu.addItem((mi) => mi.setTitle("关联任务或项目…").setIcon("link").onClick(() => this.attachRef(anchor)));
     menu.addItem((mi) => mi.setTitle("复制当前" + copyLabel + "链接").setIcon("copy").onClick(() => {
-      if (!copySource) {
+      if (!copySource || !copySource.link) {
         new import_obsidian.Notice("这一行没有可复制的链接");
         return;
       }
-      void this.copyText(copySource, copyLabel);
+      this.lastBoardCopy = { link: copySource.link, text: copySource.text };
+      void this.copyText(copySource.link, copyLabel);
     }));
     menu.addItem((mi) => mi.setTitle("返回前一位置").setIcon("undo-2").onClick(() => void this.goBack()));
   }
@@ -3411,7 +3929,7 @@ var BoardView = class extends import_obsidian.ItemView {
       nameEl.onclick = (e) => {
         e.preventDefault();
         if (e.ctrlKey || e.metaKey)
-          void this.jumpTo(ref.link);
+          void this.jumpRefFrom(ref);
       };
       row.createEl("td", { cls: "tlb-c-count" }).createSpan({ cls: "tlb-hint", text: "关联" });
       row.createEl("td", { cls: "tlb-c-bar" }).createEl("span", { cls: "tlb-pct", text: "—" });
@@ -3628,6 +4146,20 @@ var BoardView = class extends import_obsidian.ItemView {
       }
     }
   }
+  async focusFromLink(projectId, line2, name) {
+    if (!projectId) {
+      new import_obsidian.Notice("链接缺少项目参数");
+      return;
+    }
+    if (!findItem(this.plugin.settings, projectId)) {
+      new import_obsidian.Notice("链接指向的项目或任务已不存在" + (name ? "：" + name : ""));
+      return;
+    }
+    if (line2 >= 0)
+      await this.focusTask(projectId, line2, name);
+    else
+      await this.focusProject(projectId);
+  }
   async jumpToPinned(ref) {
     const owner = findItem(this.plugin.settings, ref.projectId);
     if (!owner) {
@@ -3684,6 +4216,13 @@ var BoardView = class extends import_obsidian.ItemView {
   clearPreviews() {
     this.previews.clear();
   }
+  invalidatePreviewsForNote(path) {
+    clearDocCache(path);
+    for (const [id, pv] of this.previews) {
+      if (pv.file && pv.file.path === path)
+        this.previews.delete(id);
+    }
+  }
   toggleExpand(id) {
     if (this.expanded.has(id))
       this.expanded.delete(id);
@@ -3696,7 +4235,6 @@ var BoardView = class extends import_obsidian.ItemView {
       new import_obsidian.Notice("该任务没有关联笔记");
       return;
     }
-    this.pushNav({ link: pv.file.path, line: task.line, label: task.text || "第 " + (task.line + 1) + " 行" });
     const leaf = this.app.workspace.getLeaf(true);
     try {
       await leaf.openFile(pv.file, { eState: { line: task.line } });
@@ -4174,6 +4712,7 @@ var BoardView = class extends import_obsidian.ItemView {
         e.stopPropagation();
         const menu = new import_obsidian.Menu(this.app);
         menu.addItem((item) => item.setTitle("浏览备注").setIcon("menu").onClick(() => this.openTaskNote(opv, t)));
+        menu.addItem((item) => item.setTitle("任务导出到笔记…").setIcon("file-output").onClick(() => this.exportTask(opv, t, oid)));
         menu.addItem((item) => item.setTitle("插入任务（同级）").setIcon("plus").onClick(() => void this.insertTask(opv, t, false, oid)));
         menu.addItem((item) => item.setTitle("插入子任务（下一级）").setIcon("indent").onClick(() => void this.insertTask(opv, t, true, oid)));
         const pinned = isPinned(this.plugin.settings, oid, t.line);
@@ -4185,7 +4724,8 @@ var BoardView = class extends import_obsidian.ItemView {
           void this.plugin.save().then(() => this.render());
         }));
         menu.addItem((item2) => item2.setTitle("折叠全部项目和任务").setIcon("chevrons-down-up").onClick(() => void this.plugin.toggleAllPanels()));
-        this.addRefMenuItems(menu, oid + ":" + t.line, this.taskLink(opv, t), "任务");
+        const taskCopyName = t.text || "任务";
+        this.addRefMenuItems(menu, oid + ":" + t.line, { link: this.boardUri(oid, t.line, taskCopyName), text: taskCopyName }, "任务");
         menu.showAtMouseEvent(e);
       };
       const noteBtn = line2.createEl("button", {
@@ -4674,6 +5214,8 @@ var TaskListSettingTab = class extends import_obsidian.PluginSettingTab {
       return t;
     }).addButton((b) => b.setButtonText("🔍 搜索笔记").onClick(() => {
       new NotePickerModal(this.app, (name, file) => {
+        if (!file)
+          return;
         s.syncNote = name;
         s.syncNotePath = file.path;
         void this.plugin.save().then(() => {
@@ -4808,6 +5350,7 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
     super(...arguments);
     this.settings = makeSettings();
     this.timer = null;
+    this.refreshScheduledAt = 0;
     this.syncTimer = null;
     this.navHistory = [];
     this.collapseFabText = "⇱";
@@ -4820,6 +5363,7 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
       this.settings = makeSettings();
     }
     this.registerView(VIEW_TYPE, (leaf) => new BoardView(leaf, this));
+    this.registerObsidianProtocolHandler("tlp-jump", (params) => void this.openBoardAndFocus(params));
     this.addCommand({
       id: "open",
       name: "打开任务看板（新标签页）",
@@ -4924,11 +5468,11 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
     const at = matchNoteLineByText(String(raw).split(/\r?\n/), clicked, near);
     let revealed = false;
     if (at !== null) {
-      const results = await Promise.all(this.boardViews().map((v) => v.revealNoteLine(path, at)));
+      const results = await Promise.all(this.boardViews().map((v) => v.revealNoteLine(path, at, clicked)));
       revealed = results.some(Boolean);
     }
     if (!revealed && clicked) {
-      const results = await Promise.all(this.boardViews().map((v) => v.revealNoteText(clicked)));
+      const results = await Promise.all(this.boardViews().map((v) => v.revealNoteText(clicked, path)));
       revealed = results.some(Boolean);
     }
     return revealed;
@@ -4957,25 +5501,32 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
     let changed = false;
     const walk = async (list) => {
       for (const it of list) {
-        if (it.link && !(it.children || []).some((c) => c.auto)) {
+        if (it.link) {
           const sub = parseLink(it.link);
           if (sub && sub.path && !sub.heading && !sub.block) {
             const file = fileFor(this.app, sub.path, "");
             if (file && file.path === path) {
-              let text = "";
-              try {
-                text = await this.app.vault.cachedRead(file);
-              } catch (_e) {
-                text = "";
-              }
-              if (text) {
-                const lineCount = text.split(/\r?\n/).length;
-                const { total } = countTasks(tasksInRange(parseOutline(text).root, 0, lineCount));
-                if (total > 3) {
-                  try {
-                    changed = await rederiveHeadingChildren(this.app, it, this.settings) || changed;
-                  } catch (_e) {
+              if (!(it.children || []).some((c) => c.auto)) {
+                let text = "";
+                try {
+                  text = await this.app.vault.cachedRead(file);
+                } catch (_e) {
+                  text = "";
+                }
+                if (text) {
+                  const lineCount = text.split(/\r?\n/).length;
+                  const { total } = countTasks(tasksInRange(parseOutline(text).root, 0, lineCount));
+                  if (total > 3) {
+                    try {
+                      changed = await rederiveHeadingChildren(this.app, it, this.settings) || changed;
+                    } catch (_e) {
+                    }
                   }
+                }
+              } else {
+                try {
+                  changed = await rederiveHeadingChildren(this.app, it, this.settings) || changed;
+                } catch (_e) {
                 }
               }
             }
@@ -5110,8 +5661,13 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
   }
   scheduleRefresh(path) {
     clearDocCache(path);
-    if (this.timer !== null)
+    const now = Date.now();
+    if (this.timer !== null && now - this.refreshScheduledAt >= 2e3) {
+    } else if (this.timer !== null) {
       window.clearTimeout(this.timer);
+    } else {
+      this.refreshScheduledAt = now;
+    }
     this.timer = window.setTimeout(() => {
       this.timer = null;
       void (async () => {
@@ -5132,5 +5688,27 @@ var TaskListPlugin = class extends import_obsidian.Plugin {
     if (view instanceof BoardView)
       await view.render();
     this.app.workspace.revealLeaf(leaf);
+  }
+  async openBoardAndFocus(params) {
+    const pid = String(params.project || "");
+    const lineN = Number(params.line !== void 0 ? params.line : -1);
+    const name = String(params.name || "");
+    if (!pid) {
+      new import_obsidian.Notice("看板跳转链接缺少项目参数");
+      return;
+    }
+    let leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0] || null;
+    if (!leaf) {
+      await this.openBoard();
+      leaf = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0] || null;
+    }
+    if (!leaf) {
+      new import_obsidian.Notice("打不开任务看板");
+      return;
+    }
+    this.app.workspace.revealLeaf(leaf);
+    const view = leaf.view;
+    if (view instanceof BoardView)
+      await view.focusFromLink(pid, Number.isFinite(lineN) ? lineN : -1, name);
   }
 };

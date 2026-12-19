@@ -1620,3 +1620,162 @@ export function bestTextMatch(candidates: string[], clicked: string): number | n
   }
   return best;
 }
+
+// ================================================================== //
+// 0.4.3 — export a project / task into a plain md note (pure logic)
+// ================================================================== //
+
+/** One task row: a wikilink (block id when available) + gogoga notes. */
+export interface ExportTaskRow {
+  /** `[[note#^id]]` or the fallback `[[note#heading|text]]` link. */
+  link: string;
+  /** Cleaned task text (used as the alias of a fallback link). */
+  text: string;
+  /** Task gogoga note lines, already cleaned ("" = none). */
+  notes: string[];
+  /** Nested subtasks (same source outline), same shape. */
+  children: ExportTaskRow[];
+}
+
+/** Turn a nested task list into export rows (links resolved by the caller). */
+export function toExportRows(
+  tasks: { text: string; link: string; notes: string[]; children: unknown[] }[],
+  map: (t: { text: string; link: string; notes: string[] }) => ExportTaskRow
+): ExportTaskRow[] {
+  const walk = (list: { text: string; link: string; notes: string[]; children: unknown[] }[]): ExportTaskRow[] =>
+    (Array.isArray(list) ? list : []).map((t) => ({
+      ...map(t),
+      children: walk(Array.isArray(t.children) ? (t.children as typeof list) : []),
+    }));
+  return walk(tasks);
+}
+
+/**
+ * A heading section of the exported note. Level is 1..3; deeper levels are
+ * flattened into the nearest heading as nested list text rows.
+ * `byTitle` marks "the heading link itself IS the whole task list" —
+ * the heading is the link, no block rows are repeated underneath.
+ */
+export interface ExportSection {
+  /** 1..3 heading level (1 = root project, 2 = sub, 3 = sub-sub). */
+  level: number;
+  /** Display text of the project / subproject / task. */
+  title: string;
+  /** Wikilink for the heading itself ("" = plain text heading). */
+  link: string;
+  /** "the whole heading is the task list" → no task rows underneath. */
+  byTitle: boolean;
+  tasks: ExportTaskRow[];
+  /** Deeper subprojects (level > 3 is flattened by the serializer). */
+  children: ExportSection[];
+}
+
+/**
+ * Heading text for a wikilink: `[[note#heading]]` / `[[note#^id]]` / `[[note]]`.
+ * When the display name equals the link's own target heading, the alias is
+ * omitted (`## [[note#heading]]`); otherwise `[[target|display]]` is used so
+ * the exported title still reads as the project name.
+ */
+export function exportHeadingLink(link: string, title: string): string {
+  const raw = String(link || "").trim();
+  if (!raw) return "";
+  const inner = raw.replace(/^\[\[/, "").replace(/\]\]$/, "").split("|")[0].trim();
+  if (!inner) return "";
+  const targetName = inner.includes("#")
+    ? inner.slice(inner.indexOf("#") + 1).replace(/^\^/, "").trim()
+    : "";
+  const display = String(title || "").trim();
+  if (display && targetName && display === targetName) return "[[" + inner + "]]";
+  return "[[" + inner + "|" + display + "]]";
+}
+
+/** Clean a task / project name for use as an md heading line. */
+export function exportHeadingText(title: string): string {
+  return String(title || "")
+    .replace(/[\r\n]+/g, " ")
+    .replace(/^\s*#+\s*/, "")
+    .replace(/%%[\s\S]*?%%/g, "")
+    .trim();
+}
+
+/**
+ * Serialize an export section tree to plain markdown (ggm-like style):
+ * headings for the project / subproject chain (wikilink headings when the
+ * project has a linked note), then an unordered outline of `[[note#^id]]`
+ * task links with `> ` gogoga note lines. Nothing is copied verbatim from
+ * the source tasks except their note lines, so deleting the board project
+ * afterwards does not affect the exported outline.
+ *
+ * `eol` lets the caller match the target note's line endings (LF/CRLF).
+ */
+export function serializeExportNote(root: ExportSection, eol = "\n"): string {
+  const safeTitle = exportHeadingText(root.title) || "导出项目";
+  const lines: string[] = [];
+  // Emit one task row (recursively: subtasks nest one indent deeper).
+  const drawTask = (t: ExportTaskRow, indent: string): void => {
+    const link = String(t.link || "").trim();
+    lines.push(indent + "- " + (link || exportHeadingText(t.text) || "（任务）"));
+    for (const n of Array.isArray(t.notes) ? t.notes : []) {
+      const note = String(n || "").replace(/[\r\n]+/g, " ").trim();
+      if (note) lines.push(indent + "\t> " + note);
+    }
+    for (const c of Array.isArray(t.children) ? t.children : []) drawTask(c, indent + "\t");
+  };
+  const headingLink = exportHeadingLink(root.link, safeTitle);
+  const hashes = "#".repeat(Math.max(1, Math.min(3, root.level)));
+  lines.push(hashes + " " + (headingLink || safeTitle));
+  // byTitle: the heading link IS the whole task list — nothing underneath.
+  if (!root.byTitle) {
+    for (const t of root.tasks || []) drawTask(t, "");
+  }
+  // Deeper subprojects: 2 / 3 become headings, level > 3 flattens into
+  // the nearest heading's outline (md headings stop at level 3, ggm style).
+  const drawChildren = (kids: ExportSection[], level: number, indent: string): void => {
+    for (const c of kids || []) {
+      const title = exportHeadingText(c.title) || "（子项目）";
+      const link = exportHeadingLink(c.link, title);
+      const lv = c.level || level; // real tree depth wins (root=1, sub=2, ...)
+      if (lv <= 3) {
+        if (lines.length && lines[lines.length - 1] !== "") lines.push("");
+        lines.push("#".repeat(lv) + " " + (link || title));
+        if (!c.byTitle) {
+          for (const t of c.tasks || []) drawTask(t, indent);
+        }
+        drawChildren(c.children || [], lv + 1, indent);
+      } else {
+        // Flattened: keep the chain visible as nested outline rows.
+        lines.push(indent + "- " + (link || title));
+        if (!c.byTitle) {
+          for (const t of c.tasks || []) drawTask(t, indent + "\t");
+        }
+        drawChildren(c.children || [], lv + 1, indent + "\t");
+      }
+    }
+  };
+  drawChildren(root.children || [], Math.max(2, root.level + 1), "");
+  // Trim trailing blanks, keep one leading blank after each heading block.
+  while (lines.length && lines[lines.length - 1] === "") lines.pop();
+  return lines.join(eol) + eol;
+}
+
+/**
+ * 0.4.3: does the source range [start, end) hold NOTHING but checklist tasks,
+ * their gogoga note lines and blanks? Used to decide "the heading link itself
+ * IS the task list" (export by title, no block rows) vs "group the task
+ * block links under the subproject name".
+ */
+export function isWholeTaskList(text: string, start: number, end: number): boolean {
+  const lines = String(text ?? "").split(/\r?\n/);
+  let sawTask = false;
+  for (let i = Math.max(0, Math.floor(start)); i < Math.min(lines.length, Math.floor(end)); i += 1) {
+    const l = lines[i];
+    if (!l || !l.trim()) continue;
+    if (/^\s*[-*+]\s+\[[ xX\/\-?>!]\]/.test(l)) { sawTask = true; continue; }
+    // gogoga note lines / deep continuation lines of a task row.
+    if (/^\s*(?:>\s?)/.test(l)) continue;
+    const lead = /^(\s*)/.exec(l)?.[1] || "";
+    if (lead.length >= 2 || lead.indexOf("\t") >= 0) continue;
+    return false; // a real paragraph / other content — not a pure task list
+  }
+  return sawTask;
+}
